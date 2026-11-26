@@ -156,6 +156,7 @@ uint8_t UART_RxByte;
 uint8_t DISPLAY_CAN_MESSAGE = 0;			// Turn this on/off if you want to print/ignore raw CAN Messages
 uint8_t DISPLAY_CAN_ERRORS = 0;			// Turn this on/off if you want to print/ignore CAN Errors
 
+uint32_t testBuffer = 0;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////// CAN Bus /////////////////////////////////////////////////
@@ -333,10 +334,12 @@ typedef enum
 	WATCHDOG_FAULTED  	= (1U << 3), // Assigned 0000 1000
 	FAULT  				= (1U << 4), // Assigned 0001 0000 (Non-Watchdog Fault)
 	READY  				= (1U << 5), // Assigned 0010 0000
-} State;
+} StateFlags_t;
 
-volatile State currentState = WATCHDOG_FAULTED; // init at fault on new boot, changed when safety conditions are met
-uint32_t staeFlags = 0; // Variable to hold all the states
+// volatile StateFlags_t currentState = WATCHDOG_FAULTED;
+
+volatile uint32_t stateFlags = WATCHDOG_FAULTED; // init at fault on new boot, changed when safety conditions are met
+//uint32_t stateFlags = 0; // Variable to hold all the states
 
 /*  More realistic states for future implementation
 
@@ -775,6 +778,17 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
+// Add a state flag to system state
+void SetStateFlag(StateFlags_t flag)
+{
+	stateFlags |= flag; // Bitwise OR adds flag
+}
+
+// Remove a state flag from system state
+void ClearStateFlag(StateFlags_t flag)
+{
+	stateFlags &= ~flag;
+}
 
 // Callback function for data received on UART3/terminal
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -1356,7 +1370,7 @@ void StartCommands(void *argument)
 //	char commandBuffer[COMMAND_BUFFER_SIZE]; // Buffer to contain commands
 	uint16_t commandIndex = 0; // Index for buffer
 
-	uint32_t throttleCommand = 0.0;
+	uint32_t throttleCommand = 0;
 
 	memset(commandBuffer, 0, sizeof(commandBuffer));   // Initialize commandBuffer to have all 0s
 
@@ -1382,9 +1396,13 @@ void StartCommands(void *argument)
 
     	if (commandIndex > 1)
     	{
-    		if (1) // Check if state is serial CAN control
+    		if ((stateFlags & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is serial CAN control with bitwise AND
     		{
     			// Figure out throttle command
+    			// #s received as characters:  '1,' '5,' not as ASCII
+    			throttleCommand = atoi(commandBuffer); // Convert characters into an int (basic implementation)
+    			testBuffer = throttleCommand; // For debugging
+
 
     	        // Send throttle command to motor control task
     	        xTaskNotify(
@@ -1419,7 +1437,7 @@ void StartCommands(void *argument)
 				}
 				case 'c': // Begin pedal calibration
 				{
-					if (currentState == MOTOR_SPINNING) // Don't allow calibration to begin if the motor is still rotating
+					if (stateFlags == MOTOR_SPINNING) // Don't allow calibration to begin if the motor is still rotating
 					{
 						break;
 					}
@@ -1462,6 +1480,7 @@ void StartCommands(void *argument)
 					case 'p': // Allows values to be entered for CAN pedal control
 					{
 						BSP_LED_Toggle(LED_RED);
+						SetStateFlag(CAN_PEDAL_CONTROL); // Add CAN_PEDAL_Control flag to system states
 					}
 				#endif
 
@@ -1542,12 +1561,13 @@ void StartPedalErrorCheck(void *argument)
 	  // Checks if the difference between both pedal outputs is greater than the max allowed percent difference
 	if (fabsf(inputPedalVoltagePercentages[0] - inputPedalVoltagePercentages[1]) > (maxPedalVoltageDifferencePercentage/100)) // Use fabsf() for floats
 	{
-		currentState = FAULT;
+		SetStateFlag(FAULT);
 //		BSP_LED_Toggle(LED_YELLOW);
 	}
 	else
 	{
-		currentState = READY;
+		SetStateFlag(READY);
+		ClearStateFlag(FAULT);
 	}
     osDelay(50);
   }
