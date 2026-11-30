@@ -156,7 +156,7 @@ uint8_t UART_RxByte;
 uint8_t DISPLAY_CAN_MESSAGE = 0;			// Turn this on/off if you want to print/ignore raw CAN Messages
 uint8_t DISPLAY_CAN_ERRORS = 0;			// Turn this on/off if you want to print/ignore CAN Errors
 
-uint32_t testBuffer = 0;
+uint32_t *testBuffer = NULL;
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////// CAN Bus /////////////////////////////////////////////////
@@ -214,6 +214,7 @@ float PedalDeadbandPercentage = 0.15; // Percent deadband of pedal
 // Pedal Error Checking
 float maxPedalVoltageDifferencePercentage = 10; //
 
+float convertedThrottle = 0.0;
 
 
 uint32_t lastThrottleOrBrake = 0; // Gets the time at which a throttle or break CAN message is sent
@@ -224,7 +225,7 @@ float inputPedalVoltagePercentages[2] = {0.0, 0.0}; // APPS output voltages as a
 
 char msg[20];
 char CANBuffer[100]; // Buffer used to display CAN messages on terminal
-uint16_t CalculatedValue = 0; // The value to be sent over to the MC over CAN
+uint32_t CalculatedValue = 0; // The value to be sent over to the MC over CAN
 
 uint8_t serialByte; // Rx buffer for data received via USART3/terminal
 
@@ -1038,8 +1039,7 @@ void watchdogCheck(CANRxMessage canMSG)
 void ControlPedal(void *argument)
 {
   /* USER CODE BEGIN 5 */
-
-	uint32_t throttleCommandReceived;
+	uint32_t throttleCommandReceived = 0; // Int from 0 to 100 (increments of 10) that represents the percentage throttle
 
 	HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
 //  osThreadSuspend(PedalControlHandle);
@@ -1068,79 +1068,104 @@ void ControlPedal(void *argument)
 
 #ifdef TEST_MODE
 
-//	  if(0) // Check if state is in serial CAN control
-//	  {
-//		  if (xTaskNotifyWait(
-//		                  0,
-//		                  UINT32_MAX,
-//		                  &throttleCommandReceived, // The variable to pass
-//		                  portMAX_DELAY) == pdPASS)
-//		          {
-//		              // Process received throttle command
-//		              printf("Throttle Command Received \r\n");
-//		          }
-//
-//	  }
-//	  else // Use analog control
-//	  {
-	  if (xTaskNotifyWait(
-	                  0,
-	                  UINT32_MAX,
-	                  &throttleCommandReceived, // The variable to pass
-	                  portMAX_DELAY) == pdPASS)
-	          {
-	              // Process received throttle command
-	              printf("Throttle Command Received \r\n");
-	          }
 
-	      inputPedalVoltage[0] = testPedalVoltage[0];
-	      inputPedalVoltage[1] = testPedalVoltage[1];
-//	  }
+		  inputPedalVoltage[0] = testPedalVoltage[0];
+		  inputPedalVoltage[1] = testPedalVoltage[1];
 
 #else
 	  //	UBaseType_t highWaterMark;
 
-	  	  if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK) // ADC data collected via polling with timeout of 20 units
-	  	  {
-	  		  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3 / 65535); // Pedal voltage in 3.3V range
+		  if((stateFlags & CAN_PEDAL_CONTROL) != CAN_PEDAL_CONTROL) // Check if state is not in serial CAN control
+		  {
+			  if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK) // ADC data collected via polling with timeout of 20 units
+			  {
+				  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3 / 65535); // Pedal voltage in 3.3V range
 
-	  	  }
+			  }
+		  }
+
+
+
 #endif
-	  	// Will need to think about what to do when pedal voltage is exactly the center voltage. However, this is where deadband may come in
-	  	if (inputPedalVoltage[0] > centerPedalVoltage[0] && inputPedalVoltage[0] <= maxPedalVoltage[0]) // Checks if the car is trying to accelerate and is not faulted
-	  	{
 
-	  		pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
+		  if((stateFlags & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is in serial CAN control
+		  {
+			  *testBuffer = throttleCommandReceived;
+			  // Wait for CAN throttle command to be inputed
+			  if (xTaskNotifyWait(
+						  0,
+						  UINT32_MAX,// set to 0
+						  &throttleCommandReceived, // The variable to pass the received data
+						  ((stateFlags & MOTOR_SPINNING) == MOTOR_SPINNING) ? 0 : portMAX_DELAY) == pdPASS) // Block indefinitely if the motor is not spinning
+			  {
 
-	  		CalculatedValue = ((inputPedalVoltage[0] - centerPedalVoltage[0]) / (maxPedalVoltage[0] - centerPedalVoltage[0])) * 1000;
+				  if ((stateFlags & MOTOR_SPINNING) != MOTOR_SPINNING) // Check if the motor was not previously spinning
+				  {
+					  printf("Throttle Command Received. Motor Starting... \r\n");
+					  SetStateFlag(MOTOR_SPINNING);
+				  }
+				  else // Motor previously spinning, stop it
+				  {
+					  printf("Motor stopping \r\n");
+					  ClearStateFlag(MOTOR_SPINNING);
+					  ClearStateFlag(CAN_PEDAL_CONTROL);
+				  }
+
+			  }
+
+			  // Process received throttle command
+			  *testBuffer = throttleCommandReceived;
+			  if ((stateFlags & MOTOR_SPINNING) == MOTOR_SPINNING)
+			  {
+
+				  pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
+				  CalculatedValue = throttleCommandReceived * 10; // Value to send over CAN to the MC
+
+				  // Spin motor at commanded throttle percent continuously
+				  TxData[0] = (CalculatedValue >> 8) & 0xFF;
+				  TxData[1] = CalculatedValue & 0xFF;
+			  }
+
+		  }
+		  else // Use analog control
+		  {
+			// Will need to think about what to do when pedal voltage is exactly the center voltage. However, this is where deadband may come in
+				if (inputPedalVoltage[0] > centerPedalVoltage[0] && inputPedalVoltage[0] <= maxPedalVoltage[0]) // Checks if the car is trying to accelerate and is not faulted
+				{
+
+					pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
+
+					CalculatedValue = ((inputPedalVoltage[0] - centerPedalVoltage[0]) / (maxPedalVoltage[0] - centerPedalVoltage[0])) * 1000;
 
 
-	  		// Splits 16 bit calculated value into two separate bytes. This is because the MC expects a 2 byte long data frame
-	  		// Shifting order is because of Big Endian format on MC
-	  		// 0xFF used to explicitly select the correct bits to be sent.
+					// Splits 16 bit calculated value into two separate bytes. This is because the MC expects a 2 byte long data frame
+					// Shifting order is because of Big Endian format on MC
+					// 0xFF used to explicitly select the correct bits to be sent.
 
-	  		TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00
-	  		TxData[1] = CalculatedValue & 0xFF;          // 0xc8
+					TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00
+					TxData[1] = CalculatedValue & 0xFF;          // 0xc8
 
 
 
-	  	}
-	  	else if (inputPedalVoltage[0] < centerPedalVoltage[0] && inputPedalVoltage[0] >= minPedalVoltage[0]) // Checks if the car is braking and is not faulted
-	  	{
-	  		pedalTxHeader.Identifier = cmdSetRelativeBrakeCurrent; // ID the STM is transmitting with
+				}
+				else if (inputPedalVoltage[0] < centerPedalVoltage[0] && inputPedalVoltage[0] >= minPedalVoltage[0]) // Checks if the car is braking and is not faulted
+				{
+					pedalTxHeader.Identifier = cmdSetRelativeBrakeCurrent; // ID the STM is transmitting with
 
-	  		CalculatedValue = ((inputPedalVoltage[0] - minPedalVoltage[0]) / (centerPedalVoltage[0] - minPedalVoltage[0])) * 1000;
+					CalculatedValue = ((inputPedalVoltage[0] - minPedalVoltage[0]) / (centerPedalVoltage[0] - minPedalVoltage[0])) * 1000;
 
-	  		TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00; Shifts the value to the right by 1 byte, allowing only 0s to be read with masking
-	  		TxData[1] = CalculatedValue & 0xFF;          // 0xc8; Only reads the actual value
-	  	}
-	  	else
-	  	{
+					TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00; Shifts the value to the right by 1 byte, allowing only 0s to be read with masking
+					TxData[1] = CalculatedValue & 0xFF;          // 0xc8; Only reads the actual value
+				}
+				else
+				{
 
-//	  		pedalTxHeader.Identifier = cmdDriveEnable;
-//		    TxData[0] = (0 >> 8) & 0xFF;   // 0x00
-//		    TxData[1] = 0 & 0xFF;
-	  	}
+		  //	  		pedalTxHeader.Identifier = cmdDriveEnable;
+		  //		    TxData[0] = (0 >> 8) & 0xFF;   // 0x00
+		  //		    TxData[1] = 0 & 0xFF;
+				}
+		  }
+
 
   		txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1); // returns 0 -> FIFO is Full
   		//fdcanError = hfdcan1.ErrorCode; // Returns 32 = 0x20 -> FIFO is Full
@@ -1392,7 +1417,7 @@ void StartCommands(void *argument)
 
     if (receivedByte == 'y') // Check if enter was pressed (corresponds to the end of a command)
     {
-    	commandBuffer[commandIndex] = 'F'; // Marks the end of the command
+    	commandBuffer[commandIndex] = '\0'; // Marks the end of the command
 
     	if (commandIndex > 1)
     	{
@@ -1401,7 +1426,7 @@ void StartCommands(void *argument)
     			// Figure out throttle command
     			// #s received as characters:  '1,' '5,' not as ASCII
     			throttleCommand = atoi(commandBuffer); // Convert characters into an int (basic implementation)
-    			testBuffer = throttleCommand; // For debugging
+//    			testBuffer = throttleCommand; // For debugging
 
 
     	        // Send throttle command to motor control task
@@ -1476,13 +1501,12 @@ void StartCommands(void *argument)
 				// toggleCANRx = !toggleCANRx; // toggles the value of toggleCANRx; 0 -> 1, 1 -> 0
 				// break;
 				// }
-				#ifdef TEST_MODE
-					case 'p': // Allows values to be entered for CAN pedal control
-					{
-						BSP_LED_Toggle(LED_RED);
-						SetStateFlag(CAN_PEDAL_CONTROL); // Add CAN_PEDAL_Control flag to system states
-					}
-				#endif
+
+				case 'p': // Allows values to be entered for CAN pedal control
+				{
+					SetStateFlag(CAN_PEDAL_CONTROL); // Add CAN_PEDAL_Control flag to system states
+				}
+
 
 				default: break;
 			}
