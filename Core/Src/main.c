@@ -20,7 +20,6 @@
 #include "main.h"
 #include "FreeRTOS.h"
 #include "cmsis_os2.h"
-#include "task.h"
 
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
@@ -30,7 +29,8 @@
 #include <ctype.h>
 #include <stdlib.h>
 #include <math.h>
-#include "stream_buffer.h"
+#include "stream_buffer.h" // Can fade this
+#include <stdatomic.h> // Atomic C operations library
 
 /* USER CODE END Includes */
 
@@ -138,6 +138,16 @@ const osMessageQueueAttr_t DisplayDataQueue_attributes = {
 osMessageQueueId_t processCANHandle;
 const osMessageQueueAttr_t processCAN_attributes = {
   .name = "processCAN"
+};
+/* Definitions for canControlNotify */
+osMessageQueueId_t canControlNotifyHandle;
+const osMessageQueueAttr_t canControlNotify_attributes = {
+  .name = "canControlNotify"
+};
+/* Definitions for manageSystemState */
+osMutexId_t manageSystemStateHandle;
+const osMutexAttr_t manageSystemState_attributes = {
+  .name = "manageSystemState"
 };
 /* USER CODE BEGIN PV */
 
@@ -418,6 +428,9 @@ int main(void)
 
   /* Init scheduler */
   osKernelInitialize();
+  /* Create the mutex(es) */
+  /* creation of manageSystemState */
+  manageSystemStateHandle = osMutexNew(&manageSystemState_attributes);
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
@@ -440,6 +453,9 @@ int main(void)
 
   /* creation of processCAN */
   processCANHandle = osMessageQueueNew (16, sizeof(CANRxMessage), &processCAN_attributes);
+
+  /* creation of canControlNotify */
+  canControlNotifyHandle = osMessageQueueNew (1, sizeof(uint16_t), &canControlNotify_attributes);
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
@@ -779,16 +795,19 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
-// Add a state flag to system state
+// Add a state flag to system state using atomic bitwise OR
 void SetStateFlag(StateFlags_t flag)
 {
-	stateFlags |= flag; // Bitwise OR adds flag
+	atomic_fetch_or( &stateFlags, flag ); // Returns stateFlag before writing
+
+	// Equivalent -> stateFlags |= flag;
 }
 
-// Remove a state flag from system state
+// Remove a state flag from system state using atomic bitwise AND
 void ClearStateFlag(StateFlags_t flag)
 {
-	stateFlags &= ~flag;
+	atomic_fetch_and( &stateFlags, ~flag ); // Returns stateFlag before writing
+	// Equivalent -> stateFlags &= ~flag;
 }
 
 // Callback function for data received on UART3/terminal
@@ -840,7 +859,7 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 	 memcpy(CANmsg.data, RxData, 8); // Passes a copy of RxData to CANmsg.data; '=' would not work here since array assignment can't be done, plus it would become a pointer
 //	 queueBufferMessage = CANmsg;
 
-	 osMessageQueuePut(CANRxQueueHandle, &CANmsg, 0, 0); // Adds received CAN message to CANRx queue
+	 osMessageQueuePut(CANRxQueueHandle, &CANmsg, 0, 0); // Adds received CAN message to CANRx queue; Last entry = 0 tells queue to return immediately if it is full
 	 osMessageQueuePut(processCANHandle, &CANmsg, 0, 0); // Adds received CAN message to CANRx queue
 	 osMessageQueuePut(DisplayDataQueueHandle, &CANmsg, 0, 0);
 
@@ -1062,44 +1081,33 @@ void ControlPedal(void *argument)
   {
 	  memset(TxData, 0xFF, sizeof(TxData)); // Sets all the bytes in TxData to 0xFF
 
+	  // UBaseType_t highWaterMark;
+
 //	  pedalTxHeader.Identifier = CMD_DriveEnable;
 //	  TxData[0] = (1 >> 8) & 0xFF;   // 0x00
 //	  TxData[1] = 1 & 0xFF;          // 0xc8
 
-#ifdef TEST_MODE
+//		  if (osMutexAcquire(manageSystemStateHandle, osWaitForever) == osOK) // Wait for Mutex to be acquired
+//		  {
+//			// Critical section
+//
+//			osMutexRelease(manageSystemStateHandle); // Release Mutex
+//		  }
+//
+//		  if (osMutexAcquire(manageSystemStateHandle, osWaitForever) == osOK) // Wait for Mutex to be acquired
 
-
-		  inputPedalVoltage[0] = testPedalVoltage[0];
-		  inputPedalVoltage[1] = testPedalVoltage[1];
-
-#else
-	  //	UBaseType_t highWaterMark;
-
-		  if((stateFlags & CAN_PEDAL_CONTROL) != CAN_PEDAL_CONTROL) // Check if state is not in serial CAN control
+	  	  if((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is in serial CAN control; Expression after state load is not atomic
 		  {
-			  if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK) // ADC data collected via polling with timeout of 20 units
-			  {
-				  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3 / 65535); // Pedal voltage in 3.3V range
-
-			  }
-		  }
-
-
-
-#endif
-
-		  if((stateFlags & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is in serial CAN control
-		  {
-			  *testBuffer = throttleCommandReceived;
 			  // Wait for CAN throttle command to be inputed
-			  if (xTaskNotifyWait(
-						  0,
-						  UINT32_MAX,// set to 0
-						  &throttleCommandReceived, // The variable to pass the received data
-						  ((stateFlags & MOTOR_SPINNING) == MOTOR_SPINNING) ? 0 : portMAX_DELAY) == pdPASS) // Block indefinitely if the motor is not spinning
+
+			  if (osMessageQueueGet(
+						  canControlNotifyHandle,
+						  &throttleCommandReceived,
+						  NULL,
+						  ((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING) ? 0 : osWaitForever) == osOK)
 			  {
 
-				  if ((stateFlags & MOTOR_SPINNING) != MOTOR_SPINNING) // Check if the motor was not previously spinning
+				  if ((atomic_load(&stateFlags) & MOTOR_SPINNING) != MOTOR_SPINNING) // Check if the motor was not previously spinning
 				  {
 					  printf("Throttle Command Received. Motor Starting... \r\n");
 					  SetStateFlag(MOTOR_SPINNING);
@@ -1109,13 +1117,14 @@ void ControlPedal(void *argument)
 					  printf("Motor stopping \r\n");
 					  ClearStateFlag(MOTOR_SPINNING);
 					  ClearStateFlag(CAN_PEDAL_CONTROL);
+					  CalculatedValue = 0;
 				  }
 
 			  }
 
 			  // Process received throttle command
 			  *testBuffer = throttleCommandReceived;
-			  if ((stateFlags & MOTOR_SPINNING) == MOTOR_SPINNING)
+			  if ((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING)
 			  {
 
 				  pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
@@ -1129,41 +1138,58 @@ void ControlPedal(void *argument)
 		  }
 		  else // Use analog control
 		  {
+
+			#ifdef TEST_MODE
+
+
+			  	inputPedalVoltage[0] = testPedalVoltage[0];
+			  	inputPedalVoltage[1] = testPedalVoltage[1];
+
+			#else
+
+				if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK) // ADC data collected via polling with timeout of 20 units
+				{
+					inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3 / 65535); // Pedal voltage in 3.3V range
+
+				}
+
+			#endif
+
 			// Will need to think about what to do when pedal voltage is exactly the center voltage. However, this is where deadband may come in
-				if (inputPedalVoltage[0] > centerPedalVoltage[0] && inputPedalVoltage[0] <= maxPedalVoltage[0]) // Checks if the car is trying to accelerate and is not faulted
-				{
+			if (inputPedalVoltage[0] > centerPedalVoltage[0] && inputPedalVoltage[0] <= maxPedalVoltage[0]) // Checks if the car is trying to accelerate and is not faulted
+			{
 
-					pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
+				pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
 
-					CalculatedValue = ((inputPedalVoltage[0] - centerPedalVoltage[0]) / (maxPedalVoltage[0] - centerPedalVoltage[0])) * 1000;
-
-
-					// Splits 16 bit calculated value into two separate bytes. This is because the MC expects a 2 byte long data frame
-					// Shifting order is because of Big Endian format on MC
-					// 0xFF used to explicitly select the correct bits to be sent.
-
-					TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00
-					TxData[1] = CalculatedValue & 0xFF;          // 0xc8
+				CalculatedValue = ((inputPedalVoltage[0] - centerPedalVoltage[0]) / (maxPedalVoltage[0] - centerPedalVoltage[0])) * 1000;
 
 
+				// Splits 16 bit calculated value into two separate bytes. This is because the MC expects a 2 byte long data frame
+				// Shifting order is because of Big Endian format on MC
+				// 0xFF used to explicitly select the correct bits to be sent.
 
-				}
-				else if (inputPedalVoltage[0] < centerPedalVoltage[0] && inputPedalVoltage[0] >= minPedalVoltage[0]) // Checks if the car is braking and is not faulted
-				{
-					pedalTxHeader.Identifier = cmdSetRelativeBrakeCurrent; // ID the STM is transmitting with
+				TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00
+				TxData[1] = CalculatedValue & 0xFF;          // 0xc8
 
-					CalculatedValue = ((inputPedalVoltage[0] - minPedalVoltage[0]) / (centerPedalVoltage[0] - minPedalVoltage[0])) * 1000;
 
-					TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00; Shifts the value to the right by 1 byte, allowing only 0s to be read with masking
-					TxData[1] = CalculatedValue & 0xFF;          // 0xc8; Only reads the actual value
-				}
-				else
-				{
 
-		  //	  		pedalTxHeader.Identifier = cmdDriveEnable;
-		  //		    TxData[0] = (0 >> 8) & 0xFF;   // 0x00
-		  //		    TxData[1] = 0 & 0xFF;
-				}
+			}
+			else if (inputPedalVoltage[0] < centerPedalVoltage[0] && inputPedalVoltage[0] >= minPedalVoltage[0]) // Checks if the car is braking and is not faulted
+			{
+				pedalTxHeader.Identifier = cmdSetRelativeBrakeCurrent; // ID the STM is transmitting with
+
+				CalculatedValue = ((inputPedalVoltage[0] - minPedalVoltage[0]) / (centerPedalVoltage[0] - minPedalVoltage[0])) * 1000;
+
+				TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00; Shifts the value to the right by 1 byte, allowing only 0s to be read with masking
+				TxData[1] = CalculatedValue & 0xFF;          // 0xc8; Only reads the actual value
+			}
+			else
+			{
+
+				//pedalTxHeader.Identifier = cmdDriveEnable;
+				//TxData[0] = (0 >> 8) & 0xFF;   // 0x00
+				//TxData[1] = 0 & 0xFF;
+			}
 		  }
 
 
@@ -1209,8 +1235,8 @@ void StartCANWatchdog(void *argument)
 	// the following watchdog relies on receiving messages from osMessageQueueGet()
 	// if nothing arrives (i.e., all ECUs are dead) it will stop functioning
 
-	 queueCount = osMessageQueueGetCount(CANRxQueueHandle);
-	 queueSpace = osMessageQueueGetSpace(CANRxQueueHandle);
+//	 queueCount = osMessageQueueGetCount(CANRxQueueHandle);
+//	 queueSpace = osMessageQueueGetSpace(CANRxQueueHandle);
 
 	 CANRxMessage canMSG;
 	 osMessageQueueGet(CANRxQueueHandle, &canMSG, NULL, 100); // Gets and removes item from CANRx queue; puts task in blocked state for 100ms if queue is full
@@ -1419,25 +1445,37 @@ void StartCommands(void *argument)
     {
     	commandBuffer[commandIndex] = '\0'; // Marks the end of the command
 
-    	if (commandIndex > 1)
+    	if (commandIndex > 1) // User entered a command greater than one character
     	{
-    		if ((stateFlags & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is serial CAN control with bitwise AND
-    		{
-    			// Figure out throttle command
-    			// #s received as characters:  '1,' '5,' not as ASCII
-    			throttleCommand = atoi(commandBuffer); // Convert characters into an int (basic implementation)
-//    			testBuffer = throttleCommand; // For debugging
-
-
-    	        // Send throttle command to motor control task
-    	        xTaskNotify(
-    	            (TaskHandle_t)PedalControlHandle, // Task to notify
-    	            throttleCommand, // Value being sent to the receiving task
-    	            eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
-    	        );
-    		}
-    		commandIndex = 0;
     		printf("Multi-character input \r\n");
+
+    		if (((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL)) // Check if state is serial CAN control with bitwise AND
+    		{
+    			if (((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING)) // Check if the motor is already spinning
+    			{
+    				// Reject throttle command
+    				printf("Motor already spinning \r\n");
+    			}
+    			else // Accept throttle command
+    			{
+        			// #s received as characters:  '1,' '5,' not as ASCII
+        			throttleCommand = atoi(commandBuffer); // Convert characters into an int (basic implementation)
+        			// testBuffer = throttleCommand; // For debugging
+
+        	        // Send throttle command to motor control task
+        			osMessageQueuePut(canControlNotifyHandle, &throttleCommand, 0, 0); // Adds received CAN message to CANcontrol queue
+
+    			}
+
+    		}
+
+    		// Display list of current states
+//    		if ()
+//    		{
+//
+//    		}
+
+    		commandIndex = 0;
     	}
     	else
     	{
@@ -1462,7 +1500,7 @@ void StartCommands(void *argument)
 				}
 				case 'c': // Begin pedal calibration
 				{
-					if (stateFlags == MOTOR_SPINNING) // Don't allow calibration to begin if the motor is still rotating
+					if ((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING) // Don't allow calibration to begin if the motor is still rotating
 					{
 						break;
 					}
@@ -1504,7 +1542,17 @@ void StartCommands(void *argument)
 
 				case 'p': // Allows values to be entered for CAN pedal control
 				{
-					SetStateFlag(CAN_PEDAL_CONTROL); // Add CAN_PEDAL_Control flag to system states
+					if ((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if already in serial CAN control mode -- deactivate state
+					{
+						ClearStateFlag(CAN_PEDAL_CONTROL); // Clears CAN_PEDAL_Control flag from system states
+						printf("CAN control end");
+
+					}
+					else // Not in serial CAN control mode -- activate state
+					{
+						SetStateFlag(CAN_PEDAL_CONTROL); // Add CAN_PEDAL_Control flag to system states
+						printf("CAN control start");
+					}
 				}
 
 
