@@ -50,9 +50,13 @@
 #define  InvertAnalogTwoPedal 0 // Swap the max and min pedal voltages on analog line two
 #define TEST_MODE
 
+#define TX_TIMEOUT_MS     100U
+#define RX_TIMEOUT_MS     1000U
+
 #define UART_BUFFER_SIZE    128
 #define COMMAND_BUFFER_SIZE 5
 #define TRIGGER 1
+#define CAN_CONTROL 1 // Turn this on to control motor via CAN
 
 /* USER CODE END PD */
 
@@ -150,6 +154,13 @@ const osMutexAttr_t manageSystemState_attributes = {
   .name = "manageSystemState"
 };
 /* USER CODE BEGIN PV */
+
+/* Definitions for analog and CAN pedal control */
+const osThreadAttr_t pedalControl_attributes = {
+  .name = "pedalControl",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityHigh1,
+};
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////// Serial Communication /////////////////////////////////////////////////
@@ -311,6 +322,9 @@ void StartPedalErrorCheck(void *argument);
 
 /* USER CODE BEGIN PFP */
 
+void StartAnalogPedalControl(void *argument);
+void StartCANPedalControl(void *argument);
+
 // Prototype for CAN Transmission
 HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint32_t length);
 
@@ -339,18 +353,19 @@ CANRxMessage queueBufferRecieved; // Data being read from the queue
 // Bit masks all the states; each state is assigned a 1 and shifted some amount
 typedef enum
 {
-	PEDAL_CALIBRATION 	= (1U << 0), // Assigned 0000 0001
-	CAN_PEDAL_CONTROL	= (1U << 1), // Assigned 0000 0010
-	MOTOR_SPINNING  	= (1U << 2), // Assigned 0000 0100
-	WATCHDOG_FAULTED  	= (1U << 3), // Assigned 0000 1000
-	FAULT  				= (1U << 4), // Assigned 0001 0000 (Non-Watchdog Fault)
-	READY  				= (1U << 5), // Assigned 0010 0000
+	PEDAL_CALIBRATION 		= (1U << 0), // Assigned 0000 0000 0001
+	CAN_PEDAL_CONTROL		= (1U << 1), // Assigned 0000 0000 0010 // Need to Remove
+	MOTOR_SPINNING  		= (1U << 2), // Assigned 0000 0000 0100
+	WATCHDOG_FAULTED  		= (1U << 3), // Assigned 0000 0000 1000
+	FAULT  					= (1U << 4), // Assigned 0000 0001 0000 (Non-Watchdog Fault)
+	READY  					= (1U << 5), // Assigned 0000 0010 0000
+	MOTOR_SPINNING_NEUTRAL  = (1U << 6), // Assigned 0000 0100 0000
+	MOTOR_SPINNING_THROTTLE = (1U << 7), // Assigned 0000 1000 0000
+	MOTOR_SPINNING_REGEN 	= (1U << 8), // Assigned 0001 0000 0000
 } StateFlags_t;
 
-// volatile StateFlags_t currentState = WATCHDOG_FAULTED;
 
 volatile uint32_t stateFlags = WATCHDOG_FAULTED; // init at fault on new boot, changed when safety conditions are met
-//uint32_t stateFlags = 0; // Variable to hold all the states
 
 /*  More realistic states for future implementation
 
@@ -463,16 +478,16 @@ int main(void)
 
   /* Create the thread(s) */
   /* creation of PedalControl */
-  PedalControlHandle = osThreadNew(ControlPedal, NULL, &PedalControl_attributes);
+//  PedalControlHandle = osThreadNew(ControlPedal, NULL, &PedalControl_attributes);
 
   /* creation of CANWatchdog */
-  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
+//  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
 
   /* creation of APPSCalibration */
   APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
 
   /* creation of TestCANSend */
-  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
+//  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
 
   /* creation of DataDisplay */
   DataDisplayHandle = osThreadNew(StartDataDisplay, NULL, &DataDisplay_attributes);
@@ -488,6 +503,22 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+#if CAN_CONTROL
+
+  if (osThreadNew(StartCANPedalControl, NULL, &pedalControl_attributes) == NULL) // Allow task to be created
+  {
+    Error_Handler();
+  }
+
+#else
+
+  if (osThreadNew(StartAnalogPedalControl, NULL, &pedalControl_attributes) == NULL)
+  {
+    Error_Handler();
+  }
+
+#endif
+
   /* USER CODE END RTOS_THREADS */
 
   /* USER CODE BEGIN RTOS_EVENTS */
@@ -738,10 +769,6 @@ static void MX_FDCAN1_Init(void)
     	  Error_Handler();
       }
 
-//      TxData[0] = 0;
-//      TxData[7] = 0xFF;
-
-
   /* USER CODE END FDCAN1_Init 2 */
 
 }
@@ -847,21 +874,26 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 		 }
 
 	 }
+	 else
+	 {
+		 return;
+	 }
+
 
 //	 lastMessage = HAL_GetTick();
 	 
 	 now = HAL_GetTick();
 //   BSP_LED_On(LED_RED);
-   	 CANRxMessage CANmsg;
-	 CANmsg.id = RxHeader.Identifier;
-	 CANmsg.idType = RxHeader.IdType;
-	 CANmsg.dataLength = RxHeader.DataLength;
-	 memcpy(CANmsg.data, RxData, 8); // Passes a copy of RxData to CANmsg.data; '=' would not work here since array assignment can't be done, plus it would become a pointer
+   	 CANRxMessage canMsg;
+   	 canMsg.id = RxHeader.Identifier;
+   	 canMsg.idType = RxHeader.IdType;
+   	 canMsg.dataLength = RxHeader.DataLength;
+	 memcpy(canMsg.data, RxData, 8); // Passes a copy of RxData to CANmsg.data; '=' would not work here since array assignment can't be done, plus it would become a pointer
 //	 queueBufferMessage = CANmsg;
 
-	 osMessageQueuePut(CANRxQueueHandle, &CANmsg, 0, 0); // Adds received CAN message to CANRx queue; Last entry = 0 tells queue to return immediately if it is full
-	 osMessageQueuePut(processCANHandle, &CANmsg, 0, 0); // Adds received CAN message to CANRx queue
-	 osMessageQueuePut(DisplayDataQueueHandle, &CANmsg, 0, 0);
+	 (void)osMessageQueuePut(CANRxQueueHandle, &canMsg, 0, 0); // Adds received CAN message to CANRx queue; Last entry = 0 tells queue to return immediately if it is full
+	 (void)osMessageQueuePut(processCANHandle, &canMsg, 0, 0); // Adds received CAN message to CANRx queue
+	 (void)osMessageQueuePut(DisplayDataQueueHandle, &canMsg, 0, 0);
 
 }
 
@@ -870,9 +902,19 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint32_t length)
 {
     // local to the function; see global declaration comments
-    FDCAN_TxHeaderTypeDef txHeader = {0};
+      FDCAN_TxHeaderTypeDef txHeader = {0};
+      uint32_t startTick; // Timeout timer
+
+      // Check if data is valid
+      if (data == NULL || length > 8U || id > 0x7FFU)
+      {
+          return HAL_ERROR;
+      }
+
 //    CAN_TxHeaderTypeDef txHeader;
 //    uint32_t TxMailbox;
+
+
 	  txHeader.Identifier = id;
 	  txHeader.TxFrameType  = FDCAN_DATA_FRAME; // Remote Transmission Request (RTR) tells CAN controller we are sending data
 	  txHeader.IdType  = FDCAN_STANDARD_ID; // Identifies if we are using extended(29-bit) or standard (11-bit) CAN; It is currently set to standard
@@ -888,31 +930,28 @@ HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint32_t length)
 	      case 6: txHeader.DataLength = FDCAN_DLC_BYTES_6; break;
 	      case 7: txHeader.DataLength = FDCAN_DLC_BYTES_7; break;
 	      case 8: txHeader.DataLength = FDCAN_DLC_BYTES_8; break;
+	      default: return HAL_ERROR; // Invalid CAN payload length
 
-	      default:
-	          // Invalid CAN payload length
-	    	  txHeader.DataLength = FDCAN_DLC_BYTES_8; break;
-	          break;
 	  }
 
 	  txHeader.FDFormat = FDCAN_CLASSIC_CAN;   // Configures behavior as standard CAN
 	  txHeader.BitRateSwitch = FDCAN_BRS_OFF;  // No fast data baud-rate switching (this is for standard CAN)
 	  txHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
 	  txHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS; // Disables internal timestamp when sending data
-	  txHeader.MessageMarker = 0; // Doesn't matter since FIFOControl is off
+	  txHeader.MessageMarker = 0U; // Doesn't matter since FIFOControl is off
 
+	  startTick = HAL_GetTick();
+	  while ((txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1)) == 0U) // returns 0 -> FIFO is Full
+	  {
+		if ((HAL_GetTick() - startTick) >= TX_TIMEOUT_MS)
+		{
+			BSP_LED_On(LED_RED);
+			return HAL_TIMEOUT;
+		}
+			osDelay(1U); // Give back control to scheduler for 1ms
+	  }
 
-	  txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1); // returns 0 -> FIFO is Full
-	  	while ((status2 = HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &txHeader, data)) != HAL_OK) // Wait till a Tx mailbox is free.
-	  	{
-//	  		txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1); // returns 0 -> FIFO is Full
-//	  		fdcanError = hfdcan1.ErrorCode; // Returns 32 = 0x20 -> FIFO is Full
-	  		osDelay(50); // Give back control to scheduler for 1ms
-
-	  	}
-//    return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &txHeader, data);
-//           --> status2
-	  	return status2;
+	  return HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &txHeader, data);
 }
 
 // Function to check if a certain message was received over the last half second
@@ -1046,6 +1085,223 @@ void watchdogCheck(CANRxMessage canMSG)
 	  }
 }
 
+
+#if CAN_CONTROL
+
+	void StartCANPedalControl(void *argument)
+	{
+		uint16_t command = 0; // commanded pedal output
+		uint32_t throttleCommandReceived = 0; // Int from 0 to 100 (increments of 10) that represents the percentage throttle
+		uint32_t canId;
+		uint8_t payload[8]; // CAN message to be sent to MC
+		HAL_StatusTypeDef txStatus;
+		uint32_t lastPrintTick = 0U;
+		uint32_t lastPrintCommand = 0xFFFFFFFFU;
+		uint32_t lastPrintId = 0xFFFFFFFFU;
+		uint32_t currentState;
+
+		(void)argument; // Disregard function argument
+
+		for (;;)
+		{
+
+			currentState = atomic_load(&stateFlags);
+
+			if (osMessageQueueGet(
+						 canControlNotifyHandle,
+						 &throttleCommandReceived,
+						 NULL,
+						 ((currentState & MOTOR_SPINNING) == MOTOR_SPINNING) ? 0 : osWaitForever) == osOK)
+			{
+
+				if ((currentState & MOTOR_SPINNING) != MOTOR_SPINNING) // Check if the motor was not previously spinning
+				{
+				   printf("Throttle Command Received. Motor Starting... \r\n");
+				   SetStateFlag(MOTOR_SPINNING);
+				}
+				else // Motor previously spinning, stop it
+				{
+				   printf("Motor stopping \r\n");
+				   ClearStateFlag(MOTOR_SPINNING);
+				}
+
+			 }
+
+			 memset(payload, 0, sizeof(payload));
+
+			 // Process received throttle command
+			 *testBuffer = throttleCommandReceived;
+
+			 canId = cmdSetRelativeCurrent;
+			 command = throttleCommandReceived * 10U;
+
+			 // Spin motor at commanded throttle percent continuously
+			 payload[0] = (uint8_t)((command >> 8) & 0xFFU); // Shifts the value to the right by 1 byte
+			 payload[1] = (uint8_t)(command & 0xFFU);
+
+
+			 txStatus = CAN_Send(canId, payload, 8U);
+
+			/* Print only when the displayed command changes, or every 500 ms. */
+			if (txStatus != HAL_OK)
+			{
+				printf("CAN enqueue failed: status=%d, FDCAN error=0x%08lX\r\n",
+					   (int)txStatus, (unsigned long)HAL_FDCAN_GetError(&hfdcan1));
+				fflush(stdout);
+				BSP_LED_Toggle(LED_YELLOW);
+			}
+			else if ((uint32_t)command != lastPrintCommand ||
+					 (HAL_GetTick() - lastPrintTick) >= 500U)
+			{
+				printf(" %s | CAN ID 0x%03lX | command %u\r\n",
+					   ((currentState & MOTOR_SPINNING) == MOTOR_SPINNING) ? "THROTTLE" : "NEUTRAL",
+					   (unsigned long)canId,
+					   (unsigned int)command);
+				fflush(stdout);
+
+				lastPrintCommand = (uint32_t)command;
+				lastPrintId = canId;
+				lastPrintTick = HAL_GetTick();
+			}
+
+			osDelay(20U);
+		}
+
+	}
+
+#else
+	// Reads APPS voltage and sends CAN message. Operates at 50Hz
+	void StartAnalogPedalControl(void *argument)
+	{
+	    uint32_t adcRaw;
+	    uint32_t voltageMilli;
+	    uint16_t command; // commanded pedal output
+	    uint32_t canId;
+	    uint8_t payload[8]; // CAN message to be sent to MC
+	    float voltage;
+	    HAL_StatusTypeDef adcStatus;
+	    HAL_StatusTypeDef txStatus;
+	    uint32_t lastPrintTick = 0U;
+	    uint32_t lastPrintVoltage = 0xFFFFFFFFU;
+	    uint32_t lastPrintCommand = 0xFFFFFFFFU;
+	    uint32_t lastPrintId = 0xFFFFFFFFU;
+
+	    (void)argument; // Disregard function argument
+
+	    for (;;)
+		{
+			/* Read the potentiometer voltage using ADC1 channel 15 (PA3). */
+			adcStatus = HAL_ADC_Start(&hadc1);
+			if (adcStatus == HAL_OK)
+			{
+				adcStatus = HAL_ADC_PollForConversion(&hadc1, 20U);
+			}
+
+			if (adcStatus != HAL_OK)
+			{
+				(void)HAL_ADC_Stop(&hadc1);
+				printf("ADC conversion failed.\r\n");
+				fflush(stdout);
+				osDelay(20U);
+				continue;
+			}
+
+			adcRaw = HAL_ADC_GetValue(&hadc1);
+			(void)HAL_ADC_Stop(&hadc1);
+
+			// Convert 16-bit ADC reading to approximate input voltage.
+			voltage = ((float)adcRaw * 3.3f) / 65535.0f;
+			voltageMilli = (uint32_t)(voltage * 1000.0f + 0.5f);
+
+			/* Reject readings outside the calibrated pedal operating range.
+			   No CAN command is sent for an invalid/low input. */
+			if (voltage < MinPedalVoltage[0] ||
+				voltage > MaxPedalVoltage[0])
+			{
+				if ((HAL_GetTick() - lastPrintTick) >= 500U)
+				{
+					printf("APPS %.3f V (ADC %lu): outside valid range %.2f-%.2f V; CAN not sent.\r\n",
+						   voltage,
+						   (unsigned long)adcRaw,
+						   MinPedalVoltage[0],
+						   MaxPedalVoltage[0]);
+					fflush(stdout);
+					lastPrintTick = HAL_GetTick();
+				}
+
+				osDelay(20U);
+				continue;
+			}
+
+			memset(payload, 0, sizeof(payload));
+
+			if (voltage > CenterPedalVoltage[0])
+			{
+				canId = CMD_SetRelativeCurrent;
+				command = (uint16_t)(
+					((voltage - CenterPedalVoltage[0]) /
+					 (MaxPedalVoltage[0] - CenterPedalVoltage[0])) * 1000.0f);
+
+				/* Preserve a nonzero marker just above center for the dummy LED logic. */
+				if (command == 0U)
+				{
+					command = 1U;
+				}
+			}
+			else if (voltage < CenterPedalVoltage[0])
+			{
+				canId = CMD_SetRelativeBrakeCurrent;
+				command = (uint16_t)(
+					((voltage - MinPedalVoltage[0]) /
+					 (CenterPedalVoltage[0] - MinPedalVoltage[0])) * 1000.0f);
+			}
+			else
+			{
+				canId = CMD_SetRelativeCurrent;
+				command = 0U;
+			}
+
+			payload[0] = (uint8_t)((command >> 8) & 0xFFU); // Shifts the value to the right by 1 byte
+			payload[1] = (uint8_t)(command & 0xFFU);
+
+			txStatus = CAN_Send(canId, payload, 8U);
+
+			/* Print only when the displayed command changes, or every 500 ms. */
+			if (txStatus != HAL_OK)
+			{
+				printf("CAN enqueue failed: status=%d, FDCAN error=0x%08lX\r\n",
+					   (int)txStatus, (unsigned long)HAL_FDCAN_GetError(&hfdcan1));
+				fflush(stdout);
+				BSP_LED_Toggle(LED_YELLOW);
+			}
+			else if (voltageMilli != lastPrintVoltage ||
+					 (uint32_t)command != lastPrintCommand ||
+					 canId != lastPrintId ||
+					 (HAL_GetTick() - lastPrintTick) >= 500U)
+			{
+				printf("Pot %lu.%03lu V | %s | CAN ID 0x%03lX | command %u\r\n",
+					   (unsigned long)(voltageMilli / 1000U),
+					   (unsigned long)(voltageMilli % 1000U),
+					   (voltage > CenterPedalVoltage[0]) ? "THROTTLE" :
+					   (voltage < CenterPedalVoltage[0]) ? "REGEN" : "NEUTRAL",
+					   (unsigned long)canId,
+					   (unsigned int)command);
+				fflush(stdout);
+
+				lastPrintVoltage = voltageMilli;
+				lastPrintCommand = (uint32_t)command;
+				lastPrintId = canId;
+				lastPrintTick = HAL_GetTick();
+			}
+
+			osDelay(20U);
+		}
+
+	}
+
+#endif
+
+
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_ControlPedal */
@@ -1082,19 +1338,6 @@ void ControlPedal(void *argument)
 	  memset(TxData, 0xFF, sizeof(TxData)); // Sets all the bytes in TxData to 0xFF
 
 	  // UBaseType_t highWaterMark;
-
-//	  pedalTxHeader.Identifier = CMD_DriveEnable;
-//	  TxData[0] = (1 >> 8) & 0xFF;   // 0x00
-//	  TxData[1] = 1 & 0xFF;          // 0xc8
-
-//		  if (osMutexAcquire(manageSystemStateHandle, osWaitForever) == osOK) // Wait for Mutex to be acquired
-//		  {
-//			// Critical section
-//
-//			osMutexRelease(manageSystemStateHandle); // Release Mutex
-//		  }
-//
-//		  if (osMutexAcquire(manageSystemStateHandle, osWaitForever) == osOK) // Wait for Mutex to be acquired
 
 	  	  if((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is in serial CAN control; Expression after state load is not atomic
 		  {
@@ -1422,6 +1665,7 @@ void StartCommands(void *argument)
 	uint16_t commandIndex = 0; // Index for buffer
 
 	uint32_t throttleCommand = 0;
+	uint32_t currentState;
 
 	memset(commandBuffer, 0, sizeof(commandBuffer));   // Initialize commandBuffer to have all 0s
 
@@ -1440,6 +1684,7 @@ void StartCommands(void *argument)
     );
 
 
+    currentState = atomic_load(&stateFlags);
 
     if (receivedByte == 'y') // Check if enter was pressed (corresponds to the end of a command)
     {
@@ -1449,12 +1694,12 @@ void StartCommands(void *argument)
     	{
     		printf("Multi-character input \r\n");
 
-    		if (((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL)) // Check if state is serial CAN control with bitwise AND
+    		if (CAN_CONTROL) // Check if program loaded in CAN_CONTROL mode
     		{
-    			if (((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING)) // Check if the motor is already spinning
+    			if ((currentState & MOTOR_SPINNING) == MOTOR_SPINNING) // Check if the motor is already spinning
     			{
-    				// Reject throttle command
-    				printf("Motor already spinning \r\n");
+
+    				printf("Motor already spinning \r\n"); // Reject throttle command
     			}
     			else // Accept throttle command
     			{
@@ -1522,7 +1767,7 @@ void StartCommands(void *argument)
 
 					break; // Without break, other cases below will all execute until a break statement occurs
 				}
-				case 'x': // Space bar is clicked; end pedal calibration
+				case 'x': // End pedal calibration
 				{
 					centerPedalVoltage[0] = ((maxPedalVoltage[0] - minPedalVoltage[0]) / 2);
 					centerPedalVoltage[1] = ((maxPedalVoltage[1] - minPedalVoltage[1]) / 2);
@@ -1534,24 +1779,17 @@ void StartCommands(void *argument)
 					//osThreadResume(DataDisplayHandle);
 					break;
 				}
-				// case 't': // Toggles display variable for displaying CAN messages
-				// {
-				// toggleCANRx = !toggleCANRx; // toggles the value of toggleCANRx; 0 -> 1, 1 -> 0
-				// break;
-				// }
-
-				case 'p': // Allows values to be entered for CAN pedal control
+				case ' ': // Space bar is clicked; end current CAN control
 				{
-					if ((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if already in serial CAN control mode -- deactivate state
+					if ((currentState & MOTOR_SPINNING) == MOTOR_SPINNING)
 					{
-						ClearStateFlag(CAN_PEDAL_CONTROL); // Clears CAN_PEDAL_Control flag from system states
-						printf("CAN control end");
-
+						throttleCommand = 0; // Convert characters into an int (basic implementation)
+						osMessageQueuePut(canControlNotifyHandle, &throttleCommand, 0, 0);
+						break;
 					}
-					else // Not in serial CAN control mode -- activate state
+					else
 					{
-						SetStateFlag(CAN_PEDAL_CONTROL); // Add CAN_PEDAL_Control flag to system states
-						printf("CAN control start");
+						break;
 					}
 				}
 
