@@ -56,7 +56,7 @@
 #define UART_BUFFER_SIZE    128
 #define COMMAND_BUFFER_SIZE 5
 #define TRIGGER 1
-#define CAN_CONTROL 1 // Turn this on to control motor via CAN
+#define CAN_CONTROL 0 // Turn this on to control motor via CAN
 
 /* USER CODE END PD */
 
@@ -227,18 +227,12 @@ uint16_t DischargeCurrentLimit = 30; // AMS discharge current limit
 uint16_t ChargeCurrentLimit = 20; // AMS charge current limit
 
 // Pedal Calibration Constants
-float maxPedalVoltage[2] = {3.3, 0.759}; // Max voltages on both analog lines for the pedal input
-float minPedalVoltage[2] = {0.5, 0.517}; // Min voltages on both analog lines for the pedal input
-float centerPedalVoltage[2] = {0, 0}; // Center voltages on both analog lines for the pedal input. This voltage corresponds position in which braking/throttle is swapped
-float PedalDeadbandPercentage = 0.15; // Percent deadband of pedal
+float maxPedalVoltage[2] = {3.3, 3.3}; // Max voltages on both analog lines for the pedal input
+float minPedalVoltage[2] = {0.5, 0.5}; // Min voltages on both analog lines for the pedal input
+float centerPedalVoltage[2] = {2.0, 2.0}; // Center voltages on both analog lines for the pedal input. This voltage corresponds position in which braking/throttle is swapped
 
 // Pedal Error Checking
 float maxPedalVoltageDifferencePercentage = 10; //
-
-float convertedThrottle = 0.0;
-
-
-uint32_t lastThrottleOrBrake = 0; // Gets the time at which a throttle or break CAN message is sent
 
 float testPedalVoltage[2] = {2.0, 1.5}; // temporary test before circuit test implemented
 float inputPedalVoltage[2] = {0.0, 0.0}; // voltage that the APPS is outputting to the STM
@@ -484,7 +478,7 @@ int main(void)
 //  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
 
   /* creation of APPSCalibration */
-  APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
+//  APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
 
   /* creation of TestCANSend */
 //  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
@@ -669,7 +663,7 @@ static void MX_ADC1_Init(void)
 
   /** Configure Regular Channel
   */
-  sConfig.Channel = ADC_CHANNEL_2;
+  sConfig.Channel = ADC_CHANNEL_15;
   sConfig.Rank = ADC_REGULAR_RANK_1;
   sConfig.SamplingTime = ADC_SAMPLETIME_64CYCLES_5;
   sConfig.SingleDiff = ADC_SINGLE_ENDED;
@@ -705,7 +699,7 @@ static void MX_FDCAN1_Init(void)
   /* USER CODE END FDCAN1_Init 1 */
   hfdcan1.Instance = FDCAN1;
   hfdcan1.Init.FrameFormat = FDCAN_FRAME_CLASSIC;
-  hfdcan1.Init.Mode = FDCAN_MODE_INTERNAL_LOOPBACK;
+  hfdcan1.Init.Mode = FDCAN_MODE_NORMAL;
   hfdcan1.Init.AutoRetransmission = ENABLE;
   hfdcan1.Init.TransmitPause = DISABLE;
   hfdcan1.Init.ProtocolException = DISABLE;
@@ -1090,6 +1084,8 @@ void watchdogCheck(CANRxMessage canMSG)
 
 	void StartCANPedalControl(void *argument)
 	{
+		osThreadSuspend(APPSCalibrationHandle); // Suspends APPS calibration task
+
 		uint16_t command = 0; // commanded pedal output
 		uint32_t throttleCommandReceived = 0; // Int from 0 to 100 (increments of 10) that represents the percentage throttle
 		uint32_t canId;
@@ -1121,7 +1117,7 @@ void watchdogCheck(CANRxMessage canMSG)
 				}
 				else // Motor previously spinning, stop it
 				{
-				   printf("Motor stopping \r\n");
+//				   printf("Motor stopping \r\n");
 				   ClearStateFlag(MOTOR_SPINNING);
 				}
 
@@ -1173,6 +1169,8 @@ void watchdogCheck(CANRxMessage canMSG)
 	// Reads APPS voltage and sends CAN message. Operates at 50Hz
 	void StartAnalogPedalControl(void *argument)
 	{
+//		osThreadSuspend(APPSCalibrationHandle);
+
 	    uint32_t adcRaw;
 	    uint32_t voltageMilli;
 	    uint16_t command; // commanded pedal output
@@ -1215,16 +1213,16 @@ void watchdogCheck(CANRxMessage canMSG)
 
 			/* Reject readings outside the calibrated pedal operating range.
 			   No CAN command is sent for an invalid/low input. */
-			if (voltage < MinPedalVoltage[0] ||
-				voltage > MaxPedalVoltage[0])
+			if (voltage < minPedalVoltage[0] ||
+				voltage > maxPedalVoltage[0])
 			{
 				if ((HAL_GetTick() - lastPrintTick) >= 500U)
 				{
 					printf("APPS %.3f V (ADC %lu): outside valid range %.2f-%.2f V; CAN not sent.\r\n",
 						   voltage,
 						   (unsigned long)adcRaw,
-						   MinPedalVoltage[0],
-						   MaxPedalVoltage[0]);
+						   minPedalVoltage[0],
+						   maxPedalVoltage[0]);
 					fflush(stdout);
 					lastPrintTick = HAL_GetTick();
 				}
@@ -1235,12 +1233,12 @@ void watchdogCheck(CANRxMessage canMSG)
 
 			memset(payload, 0, sizeof(payload));
 
-			if (voltage > CenterPedalVoltage[0])
+			if (voltage > centerPedalVoltage[0])
 			{
-				canId = CMD_SetRelativeCurrent;
+				canId = cmdSetRelativeCurrent;
 				command = (uint16_t)(
-					((voltage - CenterPedalVoltage[0]) /
-					 (MaxPedalVoltage[0] - CenterPedalVoltage[0])) * 1000.0f);
+					((voltage - centerPedalVoltage[0]) /
+					 (maxPedalVoltage[0] - centerPedalVoltage[0])) * 1000.0f);
 
 				/* Preserve a nonzero marker just above center for the dummy LED logic. */
 				if (command == 0U)
@@ -1248,16 +1246,16 @@ void watchdogCheck(CANRxMessage canMSG)
 					command = 1U;
 				}
 			}
-			else if (voltage < CenterPedalVoltage[0])
+			else if (voltage < centerPedalVoltage[0])
 			{
-				canId = CMD_SetRelativeBrakeCurrent;
+				canId = cmdSetRelativeBrakeCurrent;
 				command = (uint16_t)(
-					((voltage - MinPedalVoltage[0]) /
-					 (CenterPedalVoltage[0] - MinPedalVoltage[0])) * 1000.0f);
+					((voltage - minPedalVoltage[0]) /
+					 (centerPedalVoltage[0] - minPedalVoltage[0])) * 1000.0f);
 			}
 			else
 			{
-				canId = CMD_SetRelativeCurrent;
+				canId = cmdSetRelativeCurrent;
 				command = 0U;
 			}
 
@@ -1282,8 +1280,8 @@ void watchdogCheck(CANRxMessage canMSG)
 				printf("Pot %lu.%03lu V | %s | CAN ID 0x%03lX | command %u\r\n",
 					   (unsigned long)(voltageMilli / 1000U),
 					   (unsigned long)(voltageMilli % 1000U),
-					   (voltage > CenterPedalVoltage[0]) ? "THROTTLE" :
-					   (voltage < CenterPedalVoltage[0]) ? "REGEN" : "NEUTRAL",
+					   (voltage > centerPedalVoltage[0]) ? "THROTTLE" :
+					   (voltage < centerPedalVoltage[0]) ? "REGEN" : "NEUTRAL",
 					   (unsigned long)canId,
 					   (unsigned int)command);
 				fflush(stdout);
@@ -1520,26 +1518,18 @@ void StartCANWatchdog(void *argument)
 void StartAPPSCalibration(void *argument)
 {
   /* USER CODE BEGIN StartAPPSCalibration */
-	printf("APPS Calibration Started \r\n");
-	osThreadSuspend(APPSCalibrationHandle); // Suspends APPS calibration task
-//	printf("APPS Calibration Started");
 
   /* Infinite loop */
   for(;;)
   {
-	// Task should be suspended if the motor is spinning
-//	  BSP_LED_Toggle(LED_YELLOW);
+	  // Task should be suspended if the motor is spinning
 	  HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
 
 	  if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK)
 	  {
-		  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3 / 65535);
+		  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3f / 65535.0f);
 //		  BSP_LED_Toggle(LED_YELLOW);
 
-	  }
-	  else
-	  {
-//		  BSP_LED_Toggle(LED_RED);
 	  }
 
 	  if (inputPedalVoltage[0] > maxPedalVoltage[0])
@@ -1553,13 +1543,11 @@ void StartAPPSCalibration(void *argument)
 
 	  // centerPedalVoltage = minPedalVoltage + ((maxPedalVoltage - minPedalVoltage) / 2);
 
-	  // printf("Max Pedal Voltage: %.3f ", maxPedalVoltage[0]);
-	  // printf("Min Pedal Voltage: %.3f ", minPedalVoltage[0]);
-	  printf("Reading Pedal Voltage... \r\n");
+	   printf("Max Pedal Voltage: %.3f | Min Pedal Voltage: %.3f ", maxPedalVoltage[0], minPedalVoltage[0]);
+//	   printf("Min Pedal Voltage: %.3f ", minPedalVoltage[0]);
 
 
-
-    //osDelay(20); // Take off for now to allow give scheduler full control of switching
+	  // osDelay(20); // Take off for now to allow give scheduler full control of switching
   }
   /* USER CODE END StartAPPSCalibration */
 }
@@ -1743,48 +1731,53 @@ void StartCommands(void *argument)
 					osThreadResume(DataDisplayHandle);
 					break;
 				}
-				case 'c': // Begin pedal calibration
+				case 'c': // Toggle pedal calibration
 				{
-					if ((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING) // Don't allow calibration to begin if the motor is still rotating
+					if ((currentState & PEDAL_CALIBRATION) == PEDAL_CALIBRATION) // Check if calibration is already in progress
 					{
-						break;
+						// Disable pedal calibration and allow pedal control to resume
+						ClearStateFlag(PEDAL_CALIBRATION);
+						osThreadSuspend(APPSCalibrationHandle);
+						printf("Ending Pedal Calibration...");
+						DISPLAY_CAN_MESSAGE = 1;
+						osThreadResume(PedalControlHandle);
+					}
+					else
+					{
+						if ((currentState & MOTOR_SPINNING) == MOTOR_SPINNING) // Don't allow calibration to begin if the motor is still rotating
+						{
+							printf("Cannot start calibration. Motor is still spinning.");
+							break;
+						}
+						else
+						{
+							// Disable pedal control and allow pedal calibration to begin
+							SetStateFlag(PEDAL_CALIBRATION);
+							DISPLAY_CAN_MESSAGE = 0;
+							status3 = osThreadSuspend(PedalControlHandle); // Suspends pedal control task
+							printf("Starting Pedal Calibration... \r\n");
+
+							//osDelay(50);
+
+							// start at the opposite end and calibrate towards the desired end
+							// 0.0 --up--> max
+							// 3.3 -down-> min
+							maxPedalVoltage[0] = 0.0f;
+							minPedalVoltage[0] = 3.3f;
+
+							osThreadResume(APPSCalibrationHandle); // Resumes APPS calibration task
+						}
 					}
 
-					DISPLAY_CAN_MESSAGE = 0;
-					printf("Starting Pedal Calibration... \r\n");
-					status3 = osThreadSuspend(PedalControlHandle); // Suspends pedal control task
-
-					//osDelay(50);
-
-					// start at the opposite end and calibrate towards the desired end
-					// 0.0 --up--> max
-					// 3.3 -down-> min
-					maxPedalVoltage[0] = 0.0f;
-					minPedalVoltage[0] = 3.3f;
-
-					printf("Click enter to complete calibration \r\n");
-					osThreadResume(APPSCalibrationHandle); // Resumes APPS calibration task
 
 					break; // Without break, other cases below will all execute until a break statement occurs
-				}
-				case 'x': // End pedal calibration
-				{
-					centerPedalVoltage[0] = ((maxPedalVoltage[0] - minPedalVoltage[0]) / 2);
-					centerPedalVoltage[1] = ((maxPedalVoltage[1] - minPedalVoltage[1]) / 2);
-					osThreadSuspend(APPSCalibrationHandle);
-					printf("Ending Pedal Calibration...");
-					DISPLAY_CAN_MESSAGE = 1;
-					osThreadResume(PedalControlHandle);
-
-					//osThreadResume(DataDisplayHandle);
-					break;
 				}
 				case ' ': // Space bar is clicked; end current CAN control
 				{
 					if ((currentState & MOTOR_SPINNING) == MOTOR_SPINNING)
 					{
 						throttleCommand = 0; // Convert characters into an int (basic implementation)
-						osMessageQueuePut(canControlNotifyHandle, &throttleCommand, 0, 0);
+						(void)osMessageQueuePut(canControlNotifyHandle, &throttleCommand, 0, 0);
 						break;
 					}
 					else
