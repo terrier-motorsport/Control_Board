@@ -24,6 +24,7 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include "stm32h7xx_hal.h"
+#include "task.h"
 #include <stdio.h>
 #include <string.h>
 #include <ctype.h>
@@ -52,11 +53,14 @@
 
 #define TX_TIMEOUT_MS     100U
 #define RX_TIMEOUT_MS     1000U
+#define FAULT_TIMEOUT_MS  500U
 
 #define UART_BUFFER_SIZE    128
 #define COMMAND_BUFFER_SIZE 5
 #define TRIGGER 1
 #define CAN_CONTROL 0 // Turn this on to control motor via CAN
+
+#define configCHECK_FOR_STACK_OVERFLOW 2
 
 /* USER CODE END PD */
 
@@ -156,11 +160,33 @@ const osMutexAttr_t manageSystemState_attributes = {
 /* USER CODE BEGIN PV */
 
 /* Definitions for analog and CAN pedal control */
+osThreadId_t AnalogPedalControlHandle;
+osThreadId_t CANPedalControlHandle;
 const osThreadAttr_t pedalControl_attributes = {
   .name = "pedalControl",
   .stack_size = 1024 * 4,
   .priority = (osPriority_t) osPriorityHigh1,
 };
+/* Definitions for FaultHandler */
+osThreadId_t FaultHandlerHandle;
+const osThreadAttr_t faultHandler_attributes = {
+  .name = "faultHandler",
+  .stack_size = 1024 * 4,
+  .priority = (osPriority_t) osPriorityHigh2,
+};
+/* Definitions for FaultHandlerQueue */
+osMessageQueueId_t FaultHandlerQueueHandle;
+const osMessageQueueAttr_t FaultHandlerQueue_attributes = {
+  .name = "FaultHandlerQueue"
+};
+/* Definitions for CalibrationQueue */
+osMessageQueueId_t CalibrationQueueHandle;
+const osMessageQueueAttr_t CalibrationQueue_attributes = {
+  .name = "CalibrationQueue"
+};
+
+UBaseType_t remainingStack;
+
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
 //////////////////////////////////// Serial Communication /////////////////////////////////////////////////
@@ -318,6 +344,7 @@ void StartPedalErrorCheck(void *argument);
 
 void StartAnalogPedalControl(void *argument);
 void StartCANPedalControl(void *argument);
+void StartFaultHandler(void *argument);
 
 // Prototype for CAN Transmission
 HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint32_t length);
@@ -348,10 +375,10 @@ CANRxMessage queueBufferRecieved; // Data being read from the queue
 typedef enum
 {
 	PEDAL_CALIBRATION 		= (1U << 0), // Assigned 0000 0000 0001
-	CAN_PEDAL_CONTROL		= (1U << 1), // Assigned 0000 0000 0010 // Need to Remove
+	PEDAL_FAULT				= (1U << 1), // Assigned 0000 0000 0010
 	MOTOR_SPINNING  		= (1U << 2), // Assigned 0000 0000 0100
 	WATCHDOG_FAULTED  		= (1U << 3), // Assigned 0000 0000 1000
-	FAULT  					= (1U << 4), // Assigned 0000 0001 0000 (Non-Watchdog Fault)
+	FAULT  					= (1U << 4), // Assigned 0000 0001 0000 (Non-Watchdog Fault) // Need to make this more specific later
 	READY  					= (1U << 5), // Assigned 0000 0010 0000
 	MOTOR_SPINNING_NEUTRAL  = (1U << 6), // Assigned 0000 0100 0000
 	MOTOR_SPINNING_THROTTLE = (1U << 7), // Assigned 0000 1000 0000
@@ -468,6 +495,10 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
+
+  FaultHandlerQueueHandle = osMessageQueueNew (16, sizeof(StateFlags_t), &FaultHandlerQueue_attributes);
+  CalibrationQueueHandle = osMessageQueueNew (16, sizeof(uint8_t), &CalibrationQueue_attributes);
+
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
@@ -478,7 +509,7 @@ int main(void)
 //  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
 
   /* creation of APPSCalibration */
-//  APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
+  APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
 
   /* creation of TestCANSend */
 //  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
@@ -497,16 +528,19 @@ int main(void)
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
+
+//  FaultHandlerHandle = osThreadNew(StartFaultHandler, NULL, &faultHandler_attributes);
+
 #if CAN_CONTROL
 
-  if (osThreadNew(StartCANPedalControl, NULL, &pedalControl_attributes) == NULL) // Allow task to be created
+  if ((CANPedalControlHandle = osThreadNew(StartCANPedalControl, NULL, &pedalControl_attributes)) == NULL) // Allow task to be created
   {
     Error_Handler();
   }
 
 #else
 
-  if (osThreadNew(StartAnalogPedalControl, NULL, &pedalControl_attributes) == NULL)
+  if ((AnalogPedalControlHandle = osThreadNew(StartAnalogPedalControl, NULL, &pedalControl_attributes)) == NULL)
   {
     Error_Handler();
   }
@@ -816,6 +850,39 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
+void vApplicationStackOverflowHook(
+    TaskHandle_t xTask,
+    char *pcTaskName)
+{
+    // Stack overflow detected!
+
+	(void)xTask;
+	(void)pcTaskName;
+//    printf("STACK OVERFLOW DETECTED!\r\n");
+//    printf("Task: %s\r\n", pcTaskName);
+
+//    taskDISABLE_INTERRUPTS();
+
+    __disable_irq();
+
+    BSP_LED_On(LED_RED);
+
+    for (;;)
+    {
+        // Halt execution
+    }
+}
+
+
+void vApplicationMallocFailedHook(void)
+{
+    __disable_irq();
+
+    BSP_LED_On(LED_RED);
+
+    for (;;);
+}
+
 // Add a state flag to system state using atomic bitwise OR
 void SetStateFlag(StateFlags_t flag)
 {
@@ -1079,12 +1146,72 @@ void watchdogCheck(CANRxMessage canMSG)
 	  }
 }
 
+	void StartFaultHandler(void *argument)
+	{
+
+		uint8_t faultPresent = 0;
+		uint32_t timeoutTick;
+		uint32_t receivedFault;
+
+		(void)argument;
+
+
+		for (;;)
+		{
+			if (osMessageQueueGet(FaultHandlerQueueHandle, &receivedFault, NULL, (faultPresent) ? 0 : osWaitForever) == osOK)
+			{
+
+				if (!faultPresent) // Only need to send notification to pedal control once
+				{
+					#if CAN_CONTROL
+
+						xTaskNotify(
+							CANPedalControlHandle, // Task to notify
+							1, // Value being sent to the receiving task
+							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+						);
+
+
+					#else
+
+						xTaskNotify(
+							AnalogPedalControlHandle, // Task to notify
+							1, // Value being sent to the receiving task
+							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+						);
+
+					#endif
+				}
+
+
+				timeoutTick = HAL_GetTick();
+				faultPresent = 1;
+			}
+
+			if ((HAL_GetTick() - timeoutTick) >= 500U)
+			{
+				#if CAN_CONTROL
+
+					osThreadResume(CANPedalControlHandle);
+
+				#else
+
+					osThreadResume(AnalogPedalControlHandle);
+
+				#endif
+				faultPresent = 0;
+
+			}
+		}
+	}
+
+
 
 #if CAN_CONTROL
 
 	void StartCANPedalControl(void *argument)
 	{
-		osThreadSuspend(APPSCalibrationHandle); // Suspends APPS calibration task
+//		osThreadSuspend(APPSCalibrationHandle); // Suspends APPS calibration task
 
 		uint16_t command = 0; // commanded pedal output
 		uint32_t throttleCommandReceived = 0; // Int from 0 to 100 (increments of 10) that represents the percentage throttle
@@ -1096,10 +1223,21 @@ void watchdogCheck(CANRxMessage canMSG)
 		uint32_t lastPrintId = 0xFFFFFFFFU;
 		uint32_t currentState;
 
+		uint32_t received;
+
 		(void)argument; // Disregard function argument
 
 		for (;;)
 		{
+//			 if (xTaskNotifyWait(
+//						 0,
+//						 UINT32_MAX,// set to 0
+//						 &received, // The variable to pass the received data
+//						 0) == pdPASS) // Only process if there is a notification, skip immediately if none
+//			 {
+//				 status3 = osThreadSuspend(CANPedalControlHandle);
+//			 }
+
 
 			currentState = atomic_load(&stateFlags);
 
@@ -1169,6 +1307,7 @@ void watchdogCheck(CANRxMessage canMSG)
 	// Reads APPS voltage and sends CAN message. Operates at 50Hz
 	void StartAnalogPedalControl(void *argument)
 	{
+		remainingStack = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
 //		osThreadSuspend(APPSCalibrationHandle);
 
 	    uint32_t adcRaw;
@@ -1184,10 +1323,22 @@ void watchdogCheck(CANRxMessage canMSG)
 	    uint32_t lastPrintCommand = 0xFFFFFFFFU;
 	    uint32_t lastPrintId = 0xFFFFFFFFU;
 
+	    uint32_t received;
+
 	    (void)argument; // Disregard function argument
 
 	    for (;;)
 		{
+
+//			 if (xTaskNotifyWait(
+//						 0,
+//						 UINT32_MAX,// set to 0
+//						 &received, // The variable to pass the received data
+//						 0) == pdPASS) // Only process if there is a notification, skip immediately if none
+//			 {
+//				osThreadSuspend(AnalogPedalControlHandle);
+//			 }
+
 			/* Read the potentiometer voltage using ADC1 channel 15 (PA3). */
 			adcStatus = HAL_ADC_Start(&hadc1);
 			if (adcStatus == HAL_OK)
@@ -1337,7 +1488,7 @@ void ControlPedal(void *argument)
 
 	  // UBaseType_t highWaterMark;
 
-	  	  if((atomic_load(&stateFlags) & CAN_PEDAL_CONTROL) == CAN_PEDAL_CONTROL) // Check if state is in serial CAN control; Expression after state load is not atomic
+	  	  if(CAN_CONTROL) // Check if state is in serial CAN control; Expression after state load is not atomic
 		  {
 			  // Wait for CAN throttle command to be inputed
 
@@ -1357,7 +1508,7 @@ void ControlPedal(void *argument)
 				  {
 					  printf("Motor stopping \r\n");
 					  ClearStateFlag(MOTOR_SPINNING);
-					  ClearStateFlag(CAN_PEDAL_CONTROL);
+//					  ClearStateFlag(CAN_PEDAL_CONTROL);
 					  CalculatedValue = 0;
 				  }
 
@@ -1519,33 +1670,87 @@ void StartAPPSCalibration(void *argument)
 {
   /* USER CODE BEGIN StartAPPSCalibration */
 
+	osThreadSuspend(APPSCalibrationHandle);
+
+	uint32_t adcRaw;
+//	uint32_t voltageMilli;
+	float voltage;
+	HAL_StatusTypeDef adcStatus;
+	uint8_t received;
+	uint32_t maxVoltageMilli = 0xFFFFFFFFU;
+	uint32_t minVoltageMilli = 0xFFFFFFFFU;
+	uint32_t lastPrintTick = 0U;
+
   /* Infinite loop */
   for(;;)
   {
+	 remainingStack = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
+	 if ((queueStatus = osMessageQueueGet(CalibrationQueueHandle, &received, NULL, 0)) == osOK) // Only process if there is a notification, skip immediately if none
+	 {
+//		 BSP_LED_On(LED_GREEN);
+		 osThreadSuspend(APPSCalibrationHandle);
+	 }
+
+	 BSP_LED_On(LED_YELLOW);
 	  // Task should be suspended if the motor is spinning
-	  HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
+//	  HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
+	  adcStatus = HAL_ADC_Start(&hadc1);
+      if (HAL_ADC_Start(&hadc1) == HAL_OK) // Starts ADC1 on STM32
+      {
+          adcStatus = HAL_ADC_PollForConversion(&hadc1, 20U);
+      }
 
-	  if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK)
+//	  if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK)
+//	  {
+//		  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3f / 65535.0f);
+////		  BSP_LED_Toggle(LED_YELLOW);
+//
+//	  }
+
+      if (adcStatus != HAL_OK)
+      {
+          (void)HAL_ADC_Stop(&hadc1);
+          printf("ADC conversion failed.\r\n");
+          fflush(stdout);
+          osDelay(20U);
+          continue;
+      }
+
+      adcRaw = HAL_ADC_GetValue(&hadc1);
+      (void)HAL_ADC_Stop(&hadc1);
+
+      /* Convert 16-bit ADC reading to approximate input voltage. */
+      voltage = ((float)adcRaw * 3.3f) / 65535.0f;
+//      voltageMilli = (uint32_t)(maxPedalVoltage * 1000.0f + 0.5f);
+
+	  if (voltage >= maxPedalVoltage[0])
 	  {
-		  inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3f / 65535.0f);
-//		  BSP_LED_Toggle(LED_YELLOW);
-
+		  maxPedalVoltage[0] = voltage;
+	  }
+	  else if (voltage < minPedalVoltage[0])
+	  {
+		  minPedalVoltage[0] = voltage;
 	  }
 
-	  if (inputPedalVoltage[0] > maxPedalVoltage[0])
-	  {
-		  maxPedalVoltage[0] = inputPedalVoltage[0];
-	  }
-	  else if (inputPedalVoltage[0] < minPedalVoltage[0])
-	  {
-		minPedalVoltage[0] = inputPedalVoltage[0];;
-	  }
+	  maxVoltageMilli = (uint32_t)(maxPedalVoltage[0] * 1000.0f + 0.5f);
+	  minVoltageMilli = (uint32_t)(minPedalVoltage[0] * 1000.0f + 0.5f);
 
 	  // centerPedalVoltage = minPedalVoltage + ((maxPedalVoltage - minPedalVoltage) / 2);
+	  if ((HAL_GetTick() - lastPrintTick) >= 500U)
+	  {
+//		  BSP_LED_Toggle(LED_GREEN);
+		  printf("Max Pedal Voltage: %lu.%03lu V | Min Pedal Voltage: %lu.%03lu V \r\n",
+				  (unsigned long)(maxVoltageMilli / 1000U),
+				  (unsigned long)(maxVoltageMilli % 1000U),
+				  (unsigned long)(minVoltageMilli / 1000U),
+				  (unsigned long)(minVoltageMilli % 1000U));
+		  fflush(stdout);
 
-	   printf("Max Pedal Voltage: %.3f | Min Pedal Voltage: %.3f ", maxPedalVoltage[0], minPedalVoltage[0]);
+		  lastPrintTick = HAL_GetTick();
+	  }
+//	  printf("A\r\n");
 //	   printf("Min Pedal Voltage: %.3f ", minPedalVoltage[0]);
-
+	  osDelay(50U);
 
 	  // osDelay(20); // Take off for now to allow give scheduler full control of switching
   }
@@ -1655,6 +1860,8 @@ void StartCommands(void *argument)
 	uint32_t throttleCommand = 0;
 	uint32_t currentState;
 
+	uint8_t sent = 1;
+
 	memset(commandBuffer, 0, sizeof(commandBuffer));   // Initialize commandBuffer to have all 0s
 
 	HAL_UART_Receive_IT(&hcom_uart[COM1], &serialByte, 1);  // Receives 1 byte of data and triggers interrupt;
@@ -1737,10 +1944,24 @@ void StartCommands(void *argument)
 					{
 						// Disable pedal calibration and allow pedal control to resume
 						ClearStateFlag(PEDAL_CALIBRATION);
-						osThreadSuspend(APPSCalibrationHandle);
+//						osThreadSuspend(APPSCalibrationHandle);
+						(void)osMessageQueuePut(CalibrationQueueHandle, &sent, 0, 0);
+//						xTaskNotify(
+//							APPSCalibrationHandle, // Task to notify
+//							1, // Value being sent to the receiving task
+//							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+//						);
 						printf("Ending Pedal Calibration...");
 						DISPLAY_CAN_MESSAGE = 1;
-						osThreadResume(PedalControlHandle);
+
+						#if CAN_CONTROL
+
+								osThreadResume(CANPedalControlHandle);
+						#else
+
+								osThreadResume(AnalogPedalControlHandle);
+
+						#endif
 					}
 					else
 					{
@@ -1754,7 +1975,25 @@ void StartCommands(void *argument)
 							// Disable pedal control and allow pedal calibration to begin
 							SetStateFlag(PEDAL_CALIBRATION);
 							DISPLAY_CAN_MESSAGE = 0;
-							status3 = osThreadSuspend(PedalControlHandle); // Suspends pedal control task
+
+							#if CAN_CONTROL
+
+								osThreadSuspend(CANPedalControlHandle); // Suspends CAN pedal control task
+//								xTaskNotify(
+//									CANPedalControlHandle, // Task to notify
+//									1, // Value being sent to the receiving task
+//									eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+//								);
+							#else
+
+								osThreadSuspend(AnalogPedalControlHandle); // Suspends analog pedal control task
+//								xTaskNotify(
+//									AnalogPedalControlHandle, // Task to notify
+//									1, // Value being sent to the receiving task
+//									eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+//								);
+
+							#endif
 							printf("Starting Pedal Calibration... \r\n");
 
 							//osDelay(50);
