@@ -76,12 +76,12 @@ ADC_HandleTypeDef hadc1;
 
 FDCAN_HandleTypeDef hfdcan1;
 
-/* Definitions for PedalControl */
-osThreadId_t PedalControlHandle;
-const osThreadAttr_t PedalControl_attributes = {
-  .name = "PedalControl",
+/* Definitions for faultHandler */
+osThreadId_t faultHandlerHandle;
+const osThreadAttr_t faultHandler_attributes = {
+  .name = "faultHandler",
   .stack_size = 128 * 4,
-  .priority = (osPriority_t) osPriorityHigh1,
+  .priority = (osPriority_t) osPriorityHigh2,
 };
 /* Definitions for CANWatchdog */
 osThreadId_t CANWatchdogHandle;
@@ -118,13 +118,6 @@ const osThreadAttr_t Commands_attributes = {
   .stack_size = 128 * 4,
   .priority = (osPriority_t) osPriorityBelowNormal,
 };
-/* Definitions for readCANRX */
-osThreadId_t readCANRXHandle;
-const osThreadAttr_t readCANRX_attributes = {
-  .name = "readCANRX",
-  .stack_size = 128 * 4,
-  .priority = (osPriority_t) osPriorityBelowNormal,
-};
 /* Definitions for pedalErrorCheck */
 osThreadId_t pedalErrorCheckHandle;
 const osThreadAttr_t pedalErrorCheck_attributes = {
@@ -152,10 +145,10 @@ osMessageQueueId_t canControlNotifyHandle;
 const osMessageQueueAttr_t canControlNotify_attributes = {
   .name = "canControlNotify"
 };
-/* Definitions for manageSystemState */
-osMutexId_t manageSystemStateHandle;
-const osMutexAttr_t manageSystemState_attributes = {
-  .name = "manageSystemState"
+/* Definitions for faultHandlerQueue */
+osMessageQueueId_t faultHandlerQueueHandle;
+const osMessageQueueAttr_t faultHandlerQueue_attributes = {
+  .name = "faultHandlerQueue"
 };
 /* USER CODE BEGIN PV */
 
@@ -166,18 +159,6 @@ const osThreadAttr_t pedalControl_attributes = {
   .name = "pedalControl",
   .stack_size = 1024 * 4,
   .priority = (osPriority_t) osPriorityHigh1,
-};
-/* Definitions for FaultHandler */
-osThreadId_t FaultHandlerHandle;
-const osThreadAttr_t faultHandler_attributes = {
-  .name = "faultHandler",
-  .stack_size = 1024 * 4,
-  .priority = (osPriority_t) osPriorityHigh2,
-};
-/* Definitions for FaultHandlerQueue */
-osMessageQueueId_t FaultHandlerQueueHandle;
-const osMessageQueueAttr_t FaultHandlerQueue_attributes = {
-  .name = "FaultHandlerQueue"
 };
 /* Definitions for CalibrationQueue */
 osMessageQueueId_t CalibrationQueueHandle;
@@ -331,13 +312,12 @@ static void MPU_Config(void);
 static void MX_GPIO_Init(void);
 static void MX_FDCAN1_Init(void);
 static void MX_ADC1_Init(void);
-void ControlPedal(void *argument);
+void startFaultHandler(void *argument);
 void StartCANWatchdog(void *argument);
 void StartAPPSCalibration(void *argument);
 void StartTestCANSend(void *argument);
 void StartDataDisplay(void *argument);
 void StartCommands(void *argument);
-void StartReadingCANRX(void *argument);
 void StartPedalErrorCheck(void *argument);
 
 /* USER CODE BEGIN PFP */
@@ -464,9 +444,6 @@ int main(void)
 
   /* Init scheduler */
   osKernelInitialize();
-  /* Create the mutex(es) */
-  /* creation of manageSystemState */
-  manageSystemStateHandle = osMutexNew(&manageSystemState_attributes);
 
   /* USER CODE BEGIN RTOS_MUTEX */
   /* add mutexes, ... */
@@ -493,26 +470,28 @@ int main(void)
   /* creation of canControlNotify */
   canControlNotifyHandle = osMessageQueueNew (1, sizeof(uint16_t), &canControlNotify_attributes);
 
+  /* creation of faultHandlerQueue */
+  faultHandlerQueueHandle = osMessageQueueNew (16, sizeof(uint8_t), &faultHandlerQueue_attributes);
+
   /* USER CODE BEGIN RTOS_QUEUES */
   /* add queues, ... */
 
-  FaultHandlerQueueHandle = osMessageQueueNew (16, sizeof(StateFlags_t), &FaultHandlerQueue_attributes);
   CalibrationQueueHandle = osMessageQueueNew (16, sizeof(uint8_t), &CalibrationQueue_attributes);
 
   /* USER CODE END RTOS_QUEUES */
 
   /* Create the thread(s) */
-  /* creation of PedalControl */
-//  PedalControlHandle = osThreadNew(ControlPedal, NULL, &PedalControl_attributes);
+  /* creation of faultHandler */
+  faultHandlerHandle = osThreadNew(startFaultHandler, NULL, &faultHandler_attributes);
 
   /* creation of CANWatchdog */
-//  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
+  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
 
   /* creation of APPSCalibration */
   APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
 
   /* creation of TestCANSend */
-//  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
+  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
 
   /* creation of DataDisplay */
   DataDisplayHandle = osThreadNew(StartDataDisplay, NULL, &DataDisplay_attributes);
@@ -520,16 +499,12 @@ int main(void)
   /* creation of Commands */
   CommandsHandle = osThreadNew(StartCommands, NULL, &Commands_attributes);
 
-  /* creation of readCANRX */
-  readCANRXHandle = osThreadNew(StartReadingCANRX, NULL, &readCANRX_attributes);
-
   /* creation of pedalErrorCheck */
   pedalErrorCheckHandle = osThreadNew(StartPedalErrorCheck, NULL, &pedalErrorCheck_attributes);
 
   /* USER CODE BEGIN RTOS_THREADS */
   /* add threads, ... */
 
-//  FaultHandlerHandle = osThreadNew(StartFaultHandler, NULL, &faultHandler_attributes);
 
 #if CAN_CONTROL
 
@@ -815,7 +790,6 @@ static void MX_GPIO_Init(void)
 
   /* GPIO Ports Clock Enable */
   __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOF_CLK_ENABLE();
   __HAL_RCC_GPIOA_CLK_ENABLE();
   __HAL_RCC_GPIOD_CLK_ENABLE();
   __HAL_RCC_GPIOB_CLK_ENABLE();
@@ -1146,66 +1120,6 @@ void watchdogCheck(CANRxMessage canMSG)
 	  }
 }
 
-	void StartFaultHandler(void *argument)
-	{
-
-		uint8_t faultPresent = 0;
-		uint32_t timeoutTick;
-		uint32_t receivedFault;
-
-		(void)argument;
-
-
-		for (;;)
-		{
-			if (osMessageQueueGet(FaultHandlerQueueHandle, &receivedFault, NULL, (faultPresent) ? 0 : osWaitForever) == osOK)
-			{
-
-				if (!faultPresent) // Only need to send notification to pedal control once
-				{
-					#if CAN_CONTROL
-
-						xTaskNotify(
-							CANPedalControlHandle, // Task to notify
-							1, // Value being sent to the receiving task
-							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
-						);
-
-
-					#else
-
-						xTaskNotify(
-							AnalogPedalControlHandle, // Task to notify
-							1, // Value being sent to the receiving task
-							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
-						);
-
-					#endif
-				}
-
-
-				timeoutTick = HAL_GetTick();
-				faultPresent = 1;
-			}
-
-			if ((HAL_GetTick() - timeoutTick) >= 500U)
-			{
-				#if CAN_CONTROL
-
-					osThreadResume(CANPedalControlHandle);
-
-				#else
-
-					osThreadResume(AnalogPedalControlHandle);
-
-				#endif
-				faultPresent = 0;
-
-			}
-		}
-	}
-
-
 
 #if CAN_CONTROL
 
@@ -1453,158 +1367,69 @@ void watchdogCheck(CANRxMessage canMSG)
 
 /* USER CODE END 4 */
 
-/* USER CODE BEGIN Header_ControlPedal */
+/* USER CODE BEGIN Header_startFaultHandler */
 /**
-  * @brief  Function implementing the PedalControl thread.
+  * @brief  Function implementing the faultHandler thread.
   * @param  argument: Not used
   * @retval None
   */
-/* USER CODE END Header_ControlPedal */
-void ControlPedal(void *argument)
+/* USER CODE END Header_startFaultHandler */
+void startFaultHandler(void *argument)
 {
   /* USER CODE BEGIN 5 */
-	uint32_t throttleCommandReceived = 0; // Int from 0 to 100 (increments of 10) that represents the percentage throttle
+	uint8_t faultPresent = 0;
+	uint32_t timeoutTick;
+	uint32_t receivedFault;
 
-	HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
-//  osThreadSuspend(PedalControlHandle);
-	centerPedalVoltage[0] = ((maxPedalVoltage[0] - minPedalVoltage[0]) / 2);
-	centerPedalVoltage[1] = ((maxPedalVoltage[1] - minPedalVoltage[1]) / 2);
-
-  FDCAN_TxHeaderTypeDef pedalTxHeader = {0};
-
-  pedalTxHeader.TxFrameType = FDCAN_DATA_FRAME;
-  pedalTxHeader.IdType = FDCAN_STANDARD_ID;
-  pedalTxHeader.DataLength = FDCAN_DLC_BYTES_8;
-  pedalTxHeader.FDFormat = FDCAN_CLASSIC_CAN;
-  pedalTxHeader.BitRateSwitch = FDCAN_BRS_OFF;
-  pedalTxHeader.ErrorStateIndicator = FDCAN_ESI_ACTIVE;
-  pedalTxHeader.TxEventFifoControl = FDCAN_NO_TX_EVENTS;
-  pedalTxHeader.MessageMarker = 0;
+	(void)argument;
 
   /* Infinite loop */
   for(;;)
   {
-	  memset(TxData, 0xFF, sizeof(TxData)); // Sets all the bytes in TxData to 0xFF
+	  if (osMessageQueueGet(faultHandlerQueueHandle, &receivedFault, NULL, (faultPresent) ? 0 : osWaitForever) == osOK)
+	  {
 
-	  // UBaseType_t highWaterMark;
-
-	  	  if(CAN_CONTROL) // Check if state is in serial CAN control; Expression after state load is not atomic
+		  if (!faultPresent) // Only need to send notification to pedal control once
 		  {
-			  // Wait for CAN throttle command to be inputed
+		  	  #if CAN_CONTROL
 
-			  if (osMessageQueueGet(
-						  canControlNotifyHandle,
-						  &throttleCommandReceived,
-						  NULL,
-						  ((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING) ? 0 : osWaitForever) == osOK)
-			  {
-
-				  if ((atomic_load(&stateFlags) & MOTOR_SPINNING) != MOTOR_SPINNING) // Check if the motor was not previously spinning
-				  {
-					  printf("Throttle Command Received. Motor Starting... \r\n");
-					  SetStateFlag(MOTOR_SPINNING);
-				  }
-				  else // Motor previously spinning, stop it
-				  {
-					  printf("Motor stopping \r\n");
-					  ClearStateFlag(MOTOR_SPINNING);
-//					  ClearStateFlag(CAN_PEDAL_CONTROL);
-					  CalculatedValue = 0;
-				  }
-
-			  }
-
-			  // Process received throttle command
-			  *testBuffer = throttleCommandReceived;
-			  if ((atomic_load(&stateFlags) & MOTOR_SPINNING) == MOTOR_SPINNING)
-			  {
-
-				  pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
-				  CalculatedValue = throttleCommandReceived * 10; // Value to send over CAN to the MC
-
-				  // Spin motor at commanded throttle percent continuously
-				  TxData[0] = (CalculatedValue >> 8) & 0xFF;
-				  TxData[1] = CalculatedValue & 0xFF;
-			  }
-
-		  }
-		  else // Use analog control
-		  {
-
-			#ifdef TEST_MODE
+				xTaskNotify(
+					CANPedalControlHandle, // Task to notify
+					1, // Value being sent to the receiving task
+					eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+				);
 
 
-			  	inputPedalVoltage[0] = testPedalVoltage[0];
-			  	inputPedalVoltage[1] = testPedalVoltage[1];
+			  #else
 
-			#else
+				xTaskNotify(
+					AnalogPedalControlHandle, // Task to notify
+					1, // Value being sent to the receiving task
+					eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
+				);
 
-				if (HAL_ADC_PollForConversion(&hadc1, 20) == HAL_OK) // ADC data collected via polling with timeout of 20 units
-				{
-					inputPedalVoltage[0] = (HAL_ADC_GetValue(&hadc1)) * (3.3 / 65535); // Pedal voltage in 3.3V range
-
-				}
-
-			#endif
-
-			// Will need to think about what to do when pedal voltage is exactly the center voltage. However, this is where deadband may come in
-			if (inputPedalVoltage[0] > centerPedalVoltage[0] && inputPedalVoltage[0] <= maxPedalVoltage[0]) // Checks if the car is trying to accelerate and is not faulted
-			{
-
-				pedalTxHeader.Identifier = cmdSetRelativeCurrent; // ID the STM is transmitting with
-
-				CalculatedValue = ((inputPedalVoltage[0] - centerPedalVoltage[0]) / (maxPedalVoltage[0] - centerPedalVoltage[0])) * 1000;
-
-
-				// Splits 16 bit calculated value into two separate bytes. This is because the MC expects a 2 byte long data frame
-				// Shifting order is because of Big Endian format on MC
-				// 0xFF used to explicitly select the correct bits to be sent.
-
-				TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00
-				TxData[1] = CalculatedValue & 0xFF;          // 0xc8
-
-
-
-			}
-			else if (inputPedalVoltage[0] < centerPedalVoltage[0] && inputPedalVoltage[0] >= minPedalVoltage[0]) // Checks if the car is braking and is not faulted
-			{
-				pedalTxHeader.Identifier = cmdSetRelativeBrakeCurrent; // ID the STM is transmitting with
-
-				CalculatedValue = ((inputPedalVoltage[0] - minPedalVoltage[0]) / (centerPedalVoltage[0] - minPedalVoltage[0])) * 1000;
-
-				TxData[0] = (CalculatedValue >> 8) & 0xFF;   // 0x00; Shifts the value to the right by 1 byte, allowing only 0s to be read with masking
-				TxData[1] = CalculatedValue & 0xFF;          // 0xc8; Only reads the actual value
-			}
-			else
-			{
-
-				//pedalTxHeader.Identifier = cmdDriveEnable;
-				//TxData[0] = (0 >> 8) & 0xFF;   // 0x00
-				//TxData[1] = 0 & 0xFF;
-			}
+			  #endif
 		  }
 
 
-  		txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1); // returns 0 -> FIFO is Full
-  		//fdcanError = hfdcan1.ErrorCode; // Returns 32 = 0x20 -> FIFO is Full
-  		fdcanError = HAL_FDCAN_GetError(&hfdcan1);
+		 timeoutTick = HAL_GetTick();
+		 faultPresent = 1;
+	  }
 
+	 if ((HAL_GetTick() - timeoutTick) >= 500U)
+	 {
+		#if CAN_CONTROL
 
-	  	while ((status = HAL_FDCAN_AddMessageToTxFifoQ(&hfdcan1, &pedalTxHeader, TxData)) != HAL_OK) // Wait till a Tx mailbox is free.
-	  	{
-//	  		txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1); // returns 0 -> FIFO is Full
-//	  		fdcanError = hfdcan1.ErrorCode; // Returns 32 = 0x20 -> FIFO is Full
-	  		BSP_LED_Toggle(LED_YELLOW);
-	  		osDelay(50); // Give back control to scheduler for 1ms
-//	  		Error_Handler();
+			osThreadResume(CANPedalControlHandle);
 
-	  	}
+		#else
 
-//	  //	highWaterMark = uxTaskGetStackHighWaterMark(NULL);
-//	  //
-//	  //	printf("Unused stack: %lu words\r\n", (uint32_t)highWaterMark); // Prints how much space a task is not using
+			osThreadResume(AnalogPedalControlHandle);
 
-	    osDelay(20); // Without delay the Tx Mailbox reaches an error, most likely it fills up to quick. Needs to be checked to confirm
+		#endif
+		faultPresent = 0;
+
+	 }
   }
   /* USER CODE END 5 */
 }
@@ -2046,42 +1871,6 @@ void StartCommands(void *argument)
 //   osDelay(50);
   }
   /* USER CODE END StartCommands */
-}
-
-/* USER CODE BEGIN Header_StartReadingCANRX */
-/**
-* @brief Function implementing the readCANRX thread.
-* @param argument: Not used
-* @retval None
-*/
-/* USER CODE END Header_StartReadingCANRX */
-void StartReadingCANRX(void *argument)
-{
-  /* USER CODE BEGIN StartReadingCANRX */
-  /* Infinite loop */
-  for(;;)
-  {
-//	CANRxMessage readCAN;
-//	osMessageQueueGet(processCANHandle, &readCAN, NULL, osWaitForever); // Gets and removes item from CANRx queue; puts task in blocked state if queue is full
-//
-//	if((readCAN.id & 0xFF) == mcNodeId) // Checks if an MC message was received
-//	{
-//		// Relevant MC messages
-//		switch(readCAN.id >> 5) // Need to get this to be the
-//		{
-//			case 0x20: // General MC message
-//			{
-//				BSP_LED_Toggle(LED_YELLOW);
-//				break;
-//			}
-//			default:
-//				break;
-//		}
-//	}
-
-    osDelay(1000);
-  }
-  /* USER CODE END StartReadingCANRX */
 }
 
 /* USER CODE BEGIN Header_StartPedalErrorCheck */
