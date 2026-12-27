@@ -94,7 +94,7 @@ const osThreadAttr_t CANWatchdog_attributes = {
 osThreadId_t APPSCalibrationHandle;
 const osThreadAttr_t APPSCalibration_attributes = {
   .name = "APPSCalibration",
-  .stack_size = 128 * 4,
+  .stack_size = 512 * 2,
   .priority = (osPriority_t) osPriorityNormal,
 };
 /* Definitions for TestCANSend */
@@ -167,6 +167,10 @@ const osMessageQueueAttr_t CalibrationQueue_attributes = {
 };
 
 UBaseType_t remainingStack;
+UBaseType_t stackBefore;
+UBaseType_t stackAfter;
+UBaseType_t stackMid;
+volatile char *failedTask = NULL;
 
 
 ///////////////////////////////////////////////////////////////////////////////////////////////
@@ -485,13 +489,13 @@ int main(void)
   faultHandlerHandle = osThreadNew(startFaultHandler, NULL, &faultHandler_attributes);
 
   /* creation of CANWatchdog */
-  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
+//  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
 
   /* creation of APPSCalibration */
   APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
 
   /* creation of TestCANSend */
-  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
+//  TestCANSendHandle = osThreadNew(StartTestCANSend, NULL, &TestCANSend_attributes);
 
   /* creation of DataDisplay */
   DataDisplayHandle = osThreadNew(StartDataDisplay, NULL, &DataDisplay_attributes);
@@ -831,7 +835,7 @@ void vApplicationStackOverflowHook(
     // Stack overflow detected!
 
 	(void)xTask;
-	(void)pcTaskName;
+	failedTask = pcTaskName;
 //    printf("STACK OVERFLOW DETECTED!\r\n");
 //    printf("Task: %s\r\n", pcTaskName);
 
@@ -1509,7 +1513,7 @@ void StartAPPSCalibration(void *argument)
   /* Infinite loop */
   for(;;)
   {
-	 remainingStack = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
+	 stackBefore = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
 	 if ((queueStatus = osMessageQueueGet(CalibrationQueueHandle, &received, NULL, 0)) == osOK) // Only process if there is a notification, skip immediately if none
 	 {
 //		 BSP_LED_On(LED_GREEN);
@@ -1520,7 +1524,7 @@ void StartAPPSCalibration(void *argument)
 	  // Task should be suspended if the motor is spinning
 //	  HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
 	  adcStatus = HAL_ADC_Start(&hadc1);
-      if (HAL_ADC_Start(&hadc1) == HAL_OK) // Starts ADC1 on STM32
+      if (adcStatus == HAL_OK) // Starts ADC1 on STM32
       {
           adcStatus = HAL_ADC_PollForConversion(&hadc1, 20U);
       }
@@ -1571,10 +1575,12 @@ void StartAPPSCalibration(void *argument)
 				  (unsigned long)(minVoltageMilli % 1000U));
 		  fflush(stdout);
 
+		  stackMid = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
 		  lastPrintTick = HAL_GetTick();
 	  }
 //	  printf("A\r\n");
 //	   printf("Min Pedal Voltage: %.3f ", minPedalVoltage[0]);
+	  stackAfter = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
 	  osDelay(50U);
 
 	  // osDelay(20); // Take off for now to allow give scheduler full control of switching
@@ -1776,6 +1782,7 @@ void StartCommands(void *argument)
 //							1, // Value being sent to the receiving task
 //							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
 //						);
+						centerPedalVoltage[0] = minPedalVoltage[0] + ((maxPedalVoltage[0] - minPedalVoltage[0]) / 2);
 						printf("Ending Pedal Calibration...");
 						DISPLAY_CAN_MESSAGE = 1;
 
