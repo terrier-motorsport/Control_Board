@@ -1346,8 +1346,7 @@ void watchdogCheck(CANRxMessage canMSG)
 			else if ((voltageMilli != lastPrintVoltage ||
 					 (uint32_t)command != lastPrintCommand ||
 					 canId != lastPrintId ||
-					 (HAL_GetTick() - lastPrintTick) >= 500U) &
-					  DISPLAY_CAN_MESSAGE)
+					 (HAL_GetTick() - lastPrintTick) >= 500U))
 			{
 				printf("Pot %lu.%03lu V | %s | CAN ID 0x%03lX | command %u\r\n",
 					   (unsigned long)(voltageMilli / 1000U),
@@ -1911,7 +1910,9 @@ void StartPedalErrorCheck(void *argument)
 	  inputPedalVoltagePercentages[1] = (inputPedalVoltage[1])/(maxPedalVoltage[1]-minPedalVoltage[1]); // APPS output 2 voltage percentage
 
 	  // Checks if the difference between both pedal outputs is greater than the max allowed percent difference
-	if (fabsf(inputPedalVoltagePercentages[0] - inputPedalVoltagePercentages[1]) > (maxPedalVoltageDifferencePercentage/100)) // Use fabsf() for floats
+	if (fabsf(inputPedalVoltagePercentages[0] - inputPedalVoltagePercentages[1]) > (maxPedalVoltageDifferencePercentage/100) ||
+			inputPedalVoltage[0] > maxPedalVoltage[0] ||
+			inputPedalVoltage[0] < minPedalVoltage[0]) // Use fabsf() for floats
 	{
 		SetStateFlag(FAULT);
 //		BSP_LED_Toggle(LED_YELLOW);
