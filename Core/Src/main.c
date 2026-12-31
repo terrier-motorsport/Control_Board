@@ -49,7 +49,7 @@
 // Pedal Calibration Inversion Constants
 #define  InvertAnalogOnePedal 0 // Swap the max and min pedal voltages on analog line one
 #define  InvertAnalogTwoPedal 0 // Swap the max and min pedal voltages on analog line two
-#define TEST_MODE
+//#define TEST_MODE
 
 #define TX_TIMEOUT_MS     100U
 #define RX_TIMEOUT_MS     1000U
@@ -186,7 +186,7 @@ uint8_t UART_RxByte;
 
 
 uint8_t DISPLAY_CAN_MESSAGE = 0;			// Turn this on/off if you want to print/ignore raw CAN Messages
-uint8_t DISPLAY_CAN_ERRORS = 0;			// Turn this on/off if you want to print/ignore CAN Errors
+uint8_t DISPLAY_CAN_ERRORS = 1;			// Turn this on/off if you want to print/ignore CAN Errors
 
 uint32_t *testBuffer = NULL;
 
@@ -231,7 +231,7 @@ const uint16_t cmdDriveEnable = ((0x0C << 5) + mcNodeId); // Set max DC brake cu
 
 
 // Data from MC
-const uint16_t RCV_MC_GeneralDataOne = ((0x20 << 5) + mcNodeId); // Using | instead of + wouldn't work here bc there would be overlap between the node ID and the packet ID
+const uint16_t RCV_MC_GeneralDataOne = ((0x1F << 5) + mcNodeId); // Using | instead of + wouldn't work here bc there would be overlap between the node ID and the packet ID
 
 // AMS Limits - This is only here temporarily, the limits will be controlled by the AMS
 uint16_t DischargeCurrentLimit = 30; // AMS discharge current limit
@@ -469,7 +469,7 @@ int main(void)
   DisplayDataQueueHandle = osMessageQueueNew (16, sizeof(CANRxMessage), &DisplayDataQueue_attributes);
 
   /* creation of processCAN */
-  processCANHandle = osMessageQueueNew (16, sizeof(CANRxMessage), &processCAN_attributes);
+//  processCANHandle = osMessageQueueNew (16, sizeof(CANRxMessage), &processCAN_attributes);
 
   /* creation of canControlNotify */
   canControlNotifyHandle = osMessageQueueNew (1, sizeof(uint16_t), &canControlNotify_attributes);
@@ -486,10 +486,10 @@ int main(void)
 
   /* Create the thread(s) */
   /* creation of faultHandler */
-  faultHandlerHandle = osThreadNew(startFaultHandler, NULL, &faultHandler_attributes);
+//  faultHandlerHandle = osThreadNew(startFaultHandler, NULL, &faultHandler_attributes);
 
   /* creation of CANWatchdog */
-//  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
+  CANWatchdogHandle = osThreadNew(StartCANWatchdog, NULL, &CANWatchdog_attributes);
 
   /* creation of APPSCalibration */
   APPSCalibrationHandle = osThreadNew(StartAPPSCalibration, NULL, &APPSCalibration_attributes);
@@ -828,6 +828,7 @@ static void MX_GPIO_Init(void)
 
 /* USER CODE BEGIN 4 */
 
+// Function that is called when a stack overflow occurs
 void vApplicationStackOverflowHook(
     TaskHandle_t xTask,
     char *pcTaskName)
@@ -841,9 +842,9 @@ void vApplicationStackOverflowHook(
 
 //    taskDISABLE_INTERRUPTS();
 
-    __disable_irq();
+    __disable_irq(); // Disables all interrupts
 
-    BSP_LED_On(LED_RED);
+    BSP_LED_On(LED_GREEN);
 
     for (;;)
     {
@@ -856,7 +857,7 @@ void vApplicationMallocFailedHook(void)
 {
     __disable_irq();
 
-    BSP_LED_On(LED_RED);
+    BSP_LED_On(LED_GREEN);
 
     for (;;);
 }
@@ -931,8 +932,8 @@ void HAL_FDCAN_RxFifo0Callback(FDCAN_HandleTypeDef *hfdcan, uint32_t RxFifo0ITs)
 //	 queueBufferMessage = CANmsg;
 
 	 (void)osMessageQueuePut(CANRxQueueHandle, &canMsg, 0, 0); // Adds received CAN message to CANRx queue; Last entry = 0 tells queue to return immediately if it is full
-	 (void)osMessageQueuePut(processCANHandle, &canMsg, 0, 0); // Adds received CAN message to CANRx queue
-	 (void)osMessageQueuePut(DisplayDataQueueHandle, &canMsg, 0, 0);
+//	 (void)osMessageQueuePut(processCANHandle, &canMsg, 0, 0); // Adds received CAN message to CANRx queue
+//	 (void)osMessageQueuePut(DisplayDataQueueHandle, &canMsg, 0, 0);
 
 }
 
@@ -980,11 +981,11 @@ HAL_StatusTypeDef CAN_Send(uint32_t id, uint8_t *data, uint32_t length)
 	  txHeader.MessageMarker = 0U; // Doesn't matter since FIFOControl is off
 
 	  startTick = HAL_GetTick();
-	  while ((txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1)) == 0U) // returns 0 -> FIFO is Full
+	  while ((txFreeLevel = HAL_FDCAN_GetTxFifoFreeLevel(&hfdcan1)) == 0U) // returns available # of space in FIFO; returns 0 -> FIFO is Full
 	  {
 		if ((HAL_GetTick() - startTick) >= TX_TIMEOUT_MS)
 		{
-			BSP_LED_On(LED_RED);
+			BSP_LED_Toggle(LED_RED);
 			return HAL_TIMEOUT;
 		}
 			osDelay(1U); // Give back control to scheduler for 1ms
@@ -1037,7 +1038,7 @@ void watchdogCheck(CANRxMessage canMSG)
 
 		  break;
 
-		case 0x41A: // (0x20 << 5) + 0x1a
+		case 0x3FA: // (0x1F << 5) + 0x1a
 		  lastMcMessage = now;
 		  mcSeen = 1;
 		  break;
@@ -1225,7 +1226,7 @@ void watchdogCheck(CANRxMessage canMSG)
 	// Reads APPS voltage and sends CAN message. Operates at 50Hz
 	void StartAnalogPedalControl(void *argument)
 	{
-		remainingStack = uxTaskGetStackHighWaterMark(APPSCalibrationHandle);
+		remainingStack = uxTaskGetStackHighWaterMark(APPSCalibrationHandle); // Returns the stack remaining for the task in words (bytes = words * 4)
 //		osThreadSuspend(APPSCalibrationHandle);
 
 	    uint32_t adcRaw;
@@ -1241,7 +1242,7 @@ void watchdogCheck(CANRxMessage canMSG)
 	    uint32_t lastPrintCommand = 0xFFFFFFFFU;
 	    uint32_t lastPrintId = 0xFFFFFFFFU;
 
-	    uint32_t received;
+//	    uint32_t received;
 
 	    (void)argument; // Disregard function argument
 
@@ -1287,10 +1288,11 @@ void watchdogCheck(CANRxMessage canMSG)
 			{
 				if ((HAL_GetTick() - lastPrintTick) >= 500U)
 				{
-					printf("APPS %.3f V (ADC %lu): outside valid range %.2f-%.2f V; CAN not sent.\r\n",
+					printf("APPS %.3f V (ADC %lu): outside valid range (%.2f, %.2f, %.2f) V; CAN not sent.\r\n",
 						   voltage,
 						   (unsigned long)adcRaw,
 						   minPedalVoltage[0],
+						   centerPedalVoltage[0],
 						   maxPedalVoltage[0]);
 					fflush(stdout);
 					lastPrintTick = HAL_GetTick();
@@ -1341,10 +1343,11 @@ void watchdogCheck(CANRxMessage canMSG)
 				fflush(stdout);
 				BSP_LED_Toggle(LED_YELLOW);
 			}
-			else if (voltageMilli != lastPrintVoltage ||
+			else if ((voltageMilli != lastPrintVoltage ||
 					 (uint32_t)command != lastPrintCommand ||
 					 canId != lastPrintId ||
-					 (HAL_GetTick() - lastPrintTick) >= 500U)
+					 (HAL_GetTick() - lastPrintTick) >= 500U) &
+					  DISPLAY_CAN_MESSAGE)
 			{
 				printf("Pot %lu.%03lu V | %s | CAN ID 0x%03lX | command %u\r\n",
 					   (unsigned long)(voltageMilli / 1000U),
@@ -1499,6 +1502,13 @@ void StartAPPSCalibration(void *argument)
 {
   /* USER CODE BEGIN StartAPPSCalibration */
 
+	/*
+	 * This task will print and update the min, center, and max pedal voltages,
+	 * however, since the values will not be saved on a power cycle, the new
+	 * pedal range must be manually set at the top of the program to ensure
+	 * they do not get overwritten
+	 */
+
 	osThreadSuspend(APPSCalibrationHandle);
 
 	uint32_t adcRaw;
@@ -1508,6 +1518,7 @@ void StartAPPSCalibration(void *argument)
 	uint8_t received;
 	uint32_t maxVoltageMilli = 0xFFFFFFFFU;
 	uint32_t minVoltageMilli = 0xFFFFFFFFU;
+	uint32_t centerVoltageMilli = 0xFFFFFFFFU;
 	uint32_t lastPrintTick = 0U;
 
   /* Infinite loop */
@@ -1520,7 +1531,7 @@ void StartAPPSCalibration(void *argument)
 		 osThreadSuspend(APPSCalibrationHandle);
 	 }
 
-	 BSP_LED_On(LED_YELLOW);
+//	 BSP_LED_On(LED_YELLOW);
 	  // Task should be suspended if the motor is spinning
 //	  HAL_ADC_Start(&hadc1); // Starts ADC1 on STM32
 	  adcStatus = HAL_ADC_Start(&hadc1);
@@ -1563,14 +1574,17 @@ void StartAPPSCalibration(void *argument)
 
 	  maxVoltageMilli = (uint32_t)(maxPedalVoltage[0] * 1000.0f + 0.5f);
 	  minVoltageMilli = (uint32_t)(minPedalVoltage[0] * 1000.0f + 0.5f);
+	  centerVoltageMilli = minVoltageMilli + (0.2 * (maxVoltageMilli - minVoltageMilli)); // Regen threshold set at 20% of range
 
 	  // centerPedalVoltage = minPedalVoltage + ((maxPedalVoltage - minPedalVoltage) / 2);
 	  if ((HAL_GetTick() - lastPrintTick) >= 500U)
 	  {
 //		  BSP_LED_Toggle(LED_GREEN);
-		  printf("Max Pedal Voltage: %lu.%03lu V | Min Pedal Voltage: %lu.%03lu V \r\n",
+		  printf("Max Pedal Voltage: %lu.%03lu V | Center Pedal Voltage: %lu.%03lu | Min Pedal Voltage: %lu.%03lu V \r\n",
 				  (unsigned long)(maxVoltageMilli / 1000U),
 				  (unsigned long)(maxVoltageMilli % 1000U),
+				  (unsigned long)(centerVoltageMilli / 1000U),
+				  (unsigned long)(centerVoltageMilli % 1000U),
 				  (unsigned long)(minVoltageMilli / 1000U),
 				  (unsigned long)(minVoltageMilli % 1000U));
 		  fflush(stdout);
@@ -1782,7 +1796,7 @@ void StartCommands(void *argument)
 //							1, // Value being sent to the receiving task
 //							eSetValueWithOverwrite // Overwrite old notification when a new one is ready (maybe not)
 //						);
-						centerPedalVoltage[0] = minPedalVoltage[0] + ((maxPedalVoltage[0] - minPedalVoltage[0]) / 2);
+						centerPedalVoltage[0] = minPedalVoltage[0] + (0.2 * (maxPedalVoltage[0] - minPedalVoltage[0]));
 						printf("Ending Pedal Calibration...");
 						DISPLAY_CAN_MESSAGE = 1;
 
